@@ -3171,3 +3171,62 @@ shops +3.6%, schools +2.2%, parks +0.8%; objective +0.038 at α = 1 with no land
   - an Open-Meteo sky adapter, off by default
 - Every result was independently checked against raw sources.
 - Native Claude Sonnet workers, by the user's choice for this run.
+
+### 26 November 2026 — E2: Zheng et al.'s own communities against the exact optimum
+
+Branch `T5.1_RL-access-gpu`, on the Windows PC, not the rig. The code is uncommitted on top of `ec47ff2`.
+New `zheng_benchmark.py`, `dynacity zheng-exact` and `tests/test_zheng_benchmark.py`.
+
+**Inputs.** From `tsinghua-fib-lab/DRL-urban-planning` at `c8cb8a1` (MIT), about 400 KB:
+- their published final plans;
+- objectives;
+- initial-plan pickles;
+- the environment code, read but never run.
+
+The pickles hold only pandas and geopandas tables. They are rebuilt from inert placeholders, so nothing in
+them runs; a pickle naming any other class is refused.
+
+**Method.** The plots are their agent's own partition. Their land-use reward and rules are ported from
+`plan_client.py` and `city.py`, and the best use per plot is found with scipy HiGHS:
+- one integer program per number of housing plots, which makes the average over housing linear;
+- the spread bonus as linearised pairs, with two valid tightening rows per plot;
+- green coverage cut into exact pieces by the 300 m buffers;
+- a second pass that requires counts still open to beat the best plan;
+- the optimum without the bonus as the starting plan for the run with it.
+
+Results are in [paper-exact-vs-rl.md](paper-exact-vs-rl.md) (E2):
+
+| Community | Service + green | With their spread bonus |
+|---|---|---|
+| Huilongguan | agent 11.7% short (proven) | 11.7–11.9% short (0.27% gap left) |
+| Dahongmen | agent 8.2% short (proven) | 8.2% short (proven) |
+
+**Mistakes found on the way, and fixed before the final runs:**
+- **Plots already in use.** The first runs let every plot change use, including the homes and services
+  already present in their initial plan (21 and 28 plots), which their agent cannot touch. Those runs
+  gave gaps of 28% and 16% and are wrong. The housing stop rule (the agent adds homes only until 60% of
+  the area is residential) was also missing.
+- **Proof flag.** It was too strict: a count that hit its time limit with a bound below the best plan
+  still counts as closed.
+- **Second pass.** It could drop a count's first-pass bound, and the best plan with it. Each count now
+  keeps the smaller of its two bounds and every plan found.
+- **Run record.** It reported `uncommitted_changes: False` for uncommitted code, because the git paths
+  were read relative to the wrong folder.
+
+All superseded outputs are kept with a note of why, under `superseded-existing-plots-free/`.
+
+**Running it here:**
+- Twenty solver processes ran this PC out of memory, so the runs use 8.
+- The PC went into standby twice during runs: once on idle, once with the lid closed for 5.7 hours. HiGHS
+  limits are wall-clock time, so those runs were redone.
+- The final runs hold a Windows keep-awake request through a scratch wrapper. That does not stop
+  lid-close sleep.
+
+**Outputs:** `C:\Users\User\dynacity-data\zheng-e2-20261126\` (`hlg.json`, `dhm.json`, `.md`, `.log`;
+their inputs under `source/`).
+
+**Verification:** 18 new tests pass. They include brute force over every valid plan of a small community
+(with and without required new housing, five weightings), the refusal of a hostile pickle, starting
+plans, and bounds kept across passes. On the real data, the program fixed to the agent's plan reproduces
+the ported reward to 1e-10. The port has not been checked against the paper's own figures: the article
+is behind a login, and the earlier read of the PDF left no copy.

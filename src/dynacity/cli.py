@@ -23,6 +23,7 @@ files rather than in-process state:
     propose-links   → candidate crossings and the rail bed as a walkway (.geojson), for a person to review
     build-links     → exact walking-distance blocks for reviewed links on an access model (.npz + report)
     search-joint    → exact optimum and greedy/NSGA-II/Bayesian optimisation for land uses plus links (.json, .md)
+    zheng-exact     → Zheng et al. 2023's communities: their agent's plan against the exact optimum on its plots (.json)
     run-plan        → a street plan in SUMO against a paired baseline (.json), without the viewer
     street-co2      → tailpipe CO2 a street closed to cars (or EV-only) removes, net of detours (.json)
     freeze-evidence → registry JSON → content-hashed EvidenceBundle
@@ -906,6 +907,43 @@ def command_search_access(args: argparse.Namespace) -> None:
     print(f"search -> {args.output} ({len(out['results'])} results, {out['record']['wall_seconds']} s)")
 
 
+def command_zheng_exact(args: argparse.Namespace) -> None:
+    from .zheng_benchmark import run_benchmark, summary_table
+
+    weights = [tuple(args.weights[i:i + 2]) for i in range(0, len(args.weights), 2)]
+    if len(args.weights) % 2:
+        raise SystemExit("--weights takes pairs: life-circle weight, greenness weight")
+    start_from = [run["exact"]["uses"] for path in args.start_from or []
+                  for run in json.loads(Path(path).read_text(encoding="utf-8"))["runs"] if "uses" in run["exact"]]
+    out = run_benchmark(args.plan, args.objectives, args.init_plan, weights=weights,
+                        spread_weights=args.spread_weights, time_limit=args.time_limit, workers=args.workers,
+                        start_from=start_from)
+    out["started_from"] = list(args.start_from or [])
+    out["source_commit"] = args.source_commit
+    import subprocess
+
+    def git(*cmd: str) -> str | None:
+        try:
+            return subprocess.run(["git", *cmd], capture_output=True, text=True, check=True,
+                                  cwd=Path(__file__).parent).stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            return None
+
+    out["code"] = {"commit": git("rev-parse", "HEAD"),
+                   "uncommitted_changes": bool(git("status", "--porcelain", "--", "zheng_benchmark.py", "cli.py"))}
+    destination = Path(args.output)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(json.dumps(out, indent=1, ensure_ascii=False), encoding="utf-8")
+    if args.summary:
+        Path(args.summary).write_text(summary_table([out]), encoding="utf-8")
+    for run in out["runs"]:
+        exact = run["exact"]
+        best = exact.get("evaluated", {}).get("reward", run["agent"]["reward"])
+        print(f"{out['community']} weights {run['life_circle_weight']:g}/{run['greenness_weight']:g}/"
+              f"{run['spread_weight']:g}: agent {run['agent']['reward']:.4f}, best {best:.4f}, bound "
+              f"{exact['bound']} ({'proven' if exact['proven_optimal'] else 'not proven'}, {exact['solve_seconds']} s)")
+
+
 def command_search_joint(args: argparse.Namespace) -> None:
     import time
 
@@ -1621,6 +1659,25 @@ def build_parser() -> argparse.ArgumentParser:
     joint.add_argument("--label")
     joint.add_argument("--seed", type=int, default=0)
     joint.set_defaults(func=command_search_joint)
+
+    zheng = subparsers.add_parser("zheng-exact", help="Zheng et al. 2023's own communities: their agent's plan "
+                                  "against the exact optimum on its plots")
+    zheng.add_argument("--plan", required=True, help="their results/<community>.geojson")
+    zheng.add_argument("--objectives", required=True, help="their objectives_<community>.yaml")
+    zheng.add_argument("--init-plan", required=True, help="their init_plan_<community>.pickle (read without "
+                       "running it; for the community area)")
+    zheng.add_argument("--weights", type=float, nargs="+", default=[4.0, 1.0],
+                       help="pairs of life-circle and greenness weights (theirs: 4 1)")
+    zheng.add_argument("--start-from", nargs="+", help="earlier zheng-exact JSON files on the same community: "
+                       "their plans are starting plans (and floors) for these runs")
+    zheng.add_argument("--spread-weights", type=float, nargs="+", default=[0.0, 0.05],
+                       help="weights on their decentralisation bonus (theirs 0.05; 0 leaves service and green)")
+    zheng.add_argument("--time-limit", type=float, default=3600.0, help="seconds per residential-plot count")
+    zheng.add_argument("--workers", type=int, default=1, help="residential-plot counts solved in parallel")
+    zheng.add_argument("--source-commit", help="commit of tsinghua-fib-lab/DRL-urban-planning the files came from")
+    zheng.add_argument("--output", required=True)
+    zheng.add_argument("--summary", help="Markdown table")
+    zheng.set_defaults(func=command_zheng_exact)
 
     run = subparsers.add_parser("run-plan", help="a street plan in SUMO against a paired baseline, without the viewer")
     run.add_argument("--traffic", required=True, help="traffic model from build-traffic")

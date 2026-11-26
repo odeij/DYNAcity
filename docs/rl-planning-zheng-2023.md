@@ -229,6 +229,17 @@ New dependencies go in an `rl` extra: `torch`, `pymoo`, and `libsumo` for the tr
 
 ## Progress
 
+### Their own communities solved exactly, experiment E2 (26 November 2026)
+
+`dynacity zheng-exact` keeps their trained agent's plots for Huilongguan and Dahongmen. It finds the best
+use for each plot under their own reward and rules, with plots already in use in their initial plan kept
+fixed.
+
+The agent's plans are 11.7% (HLG) and 8.2% (DHM) short of the proven optimum on service plus green. With
+their spread bonus included, the gaps are 11.7–11.9% (a 0.27% gap left after 40 minutes) and 8.2% (proven).
+
+Setup, checks and limits: [paper-exact-vs-rl.md](paper-exact-vs-rl.md#experiments-still-to-run) (E2).
+
 ### Exact optimum and baselines, phase A1 of the GPU plan (20 November 2026)
 
 `access_search.py` solves the land-use problem exactly as a coverage integer program (scipy HiGHS,

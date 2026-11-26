@@ -87,6 +87,51 @@ solve the assignment exactly. Score their RL plans with the same evaluator and r
 This answers "your problem is easier than theirs". If their full problem (plot cutting and roads)
 cannot be posed exactly, say so, and report the exact result for the part that can.
 
+**E2 done, 26 November 2026, land-use step only.** `dynacity zheng-exact` (`zheng_benchmark.py`).
+
+*Setup.*
+- **Inputs:** their published final plans (`results/hlg.geojson`, `results/dhm.geojson`), objectives and
+  initial plans, all from commit `c8cb8a1` of their repo.
+- **Plots fixed:** the plots are their agent's own partition: 62 plots in Huilongguan, 71 in Dahongmen.
+- **Plots already in use stay fixed:** 21 in HLG and 28 in DHM were already in use in their initial plan,
+  as homes and some services and green. Their agent can't change these, and neither can the exact solve.
+- **Their rules:**
+  - service and large-green counts are exact;
+  - a plot takes a use only if it meets that use's minimum area;
+  - only uses their objectives ask for may be placed;
+  - leftover land becomes small green;
+  - housing is added only until 60% of the area is residential, and the agent stops as soon as it
+    gets there.
+- **Reward:** theirs (4 × life circle + 1 × greenness), with and without the 0.05 spread bonus. The paper
+  reports service and green, not the bonus.
+- **Initial blocks not usable:** they number 19 (HLG) and 21 (DHM), fewer than the 30 service plots each
+  community needs, so the assignment can't be posed on them.
+- **Roads:** the released configs skip the road stage (`skip_road: true`, road weight 0). So this is the
+  whole released reward, but not the paper's road stage.
+
+| Community | Reward | Agent | Exact optimum | Agent short by | Proven | Solve |
+|---|---|---|---|---|---|---|
+| Huilongguan | service + green | 3.570 | 4.042 | 11.7% | yes | 0.4 s |
+| Huilongguan | their full reward | 3.637 | 4.117 (bound 4.128) | 11.7–11.9% | gap 0.27% | 40 min |
+| Dahongmen | service + green | 3.891 | 4.238 | 8.2% | yes | 2 min |
+| Dahongmen | their full reward | 3.952 | 4.306 | 8.2% | yes | 18 min |
+
+- **What changes.** On the same plots:
+  - the optimum reaches all five services within 500 m for more homes: 0.85 against 0.71 (HLG) and
+    0.85 against 0.75 (DHM);
+  - it gives up some green coverage, because their reward weighs service four times as much:
+    0.64 against 0.73 (HLG), 0.85 against 0.90 (DHM);
+  - 30–33 of the plots change use.
+- **Checks:**
+  - the program, fixed to the agent's plan, reproduces the ported reward to 1e-10;
+  - brute force over every valid plan of a small community agrees for five weightings;
+  - their agent's plans break none of the rules.
+- **Not checked:** the port against the paper's own published figures. The paper is behind a login and
+  no copy was found.
+- **Not claimed:** the agent also chose the plots, and the exact solve does not. This shows that on the
+  land-use step, given the agent's own plots, the trained policy is 8–12% short of an optimum that a
+  solver finds in seconds to minutes.
+
 **E3. More areas and scaling.** At least two more Beirut areas, or the Beijing communities from
 E2. Report sites, homes, effective link groups, reach patterns and solve time, and find where
 exact solving becomes impractical.
