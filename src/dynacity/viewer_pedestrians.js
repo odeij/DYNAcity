@@ -335,7 +335,7 @@ function plannerHtml() {
     <button type="button" class="more" data-plan="clear-all">Clear all street changes</button></div>`:'';
   return `<div class="lever"><div class="t">Street interventions</div>
     <label class="plan-field">Find a street<input id="plan-search" type="search" autocomplete="off" value="${esc(ui.planSearch??'')}"></label>
-    <div id="plan-results" class="plan-list">${planSearchHtml()}</div>${body}${list}</div>`;
+    <div id="plan-results" class="plan-list">${planSearchHtml()}</div>${body}${list}</div>${typeof co2PlannerHtml==='function'?co2PlannerHtml(sel):''}`;
 }
 function renderPlanner() {
   const el=$('planner');if(!el||!DATA.traffic)return;
@@ -415,6 +415,7 @@ function mobilityLabInput(target) {
   } else if(target.id==='lab-demand')lab.demand=Number(target.value);
   else if(target.id==='lab-people'){setPeople(target.checked);return;}
   else if(target.id==='lab-flows')lab.flows=target.checked;
+  else if(target.id==='co2-layer')ui.co2=target.checked;
   else if(target.id==='plan-speed') {
     if(ui.selectedRoad!==null)setPlan(ui.selectedRoad,{speed_limit_kmh:target.value===''?undefined:Number(target.value)});
     return;
@@ -430,6 +431,7 @@ function mobilityLabInput(target) {
 function mobilityLabClick(target) {
   const pick=target.closest('[data-plan-select]');
   if(pick) {selectRoad(Number(pick.dataset.planSelect),true);return true;}
+  if(typeof co2Click==='function'&&co2Click(target))return true;
   const act=target.closest('[data-plan]')?.dataset.plan,i=ui.selectedRoad;
   if(act) {
     const plan=ui.planning.get(i)??{};

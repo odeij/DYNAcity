@@ -125,6 +125,11 @@ button { cursor: pointer; touch-action: manipulation; }
 .rail button:hover { background: var(--control-hover); }
 .rail button[aria-pressed="true"] { background: rgba(255, 255, 255, 0.9); color: var(--tab-on-ink); }
 .rail svg { width: 19px; height: 19px; }
+.rail .t2d-label { font-size: 12.5px; font-weight: 700; letter-spacing: 0.02em; }
+/* The plan's CO2 total (viewer_co2.js), under the lens tabs whenever a street is changed. */
+.co2-total { position: absolute; top: calc(var(--edge) + 48px); left: 50%; transform: translateX(-50%); padding: 7px 14px; border-radius: 999px; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.co2-total[hidden] { display: none; }
+#mobility-lab .co2-big { font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 4px 0 2px; }
 .rail button[hidden] { display: none; }
 .tool-menu { position: relative; }
 .tool-menu summary { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 11px; cursor: pointer; list-style: none; font-size: 17px; letter-spacing: 2px; }
@@ -195,6 +200,25 @@ button { cursor: pointer; touch-action: manipulation; }
 #mobility-lab :is(.more, .plan-street, .note, .plan-field) { min-width: 0; overflow-wrap: anywhere; }
 #mobility-lab :is(.plan-field select, .plan-field input) { width: 100%; box-sizing: border-box; min-width: 0; }
 #mobility-lab .plan-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; margin-top: 6px; }
+#mobility-lab .co2-legend { display: grid; gap: 4px; margin: 6px 0; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--ink-2); }
+#mobility-lab .co2-legend span { display: grid; grid-template-columns: 28px 1fr; align-items: center; gap: 8px; }
+#mobility-lab .co2-legend i { display: block; border-radius: 2px; }
+/* The ranked streets to pedestrianise (viewer_co2.js). */
+#mobility-lab .co2-rank { margin: 12px 0 8px; }
+#mobility-lab .co2-modes { display: inline-flex; margin: 6px 0 0; background: var(--control); border: 1px solid var(--line); }
+#mobility-lab .co2-modes button { color: var(--ink); cursor: pointer; }
+#mobility-lab .co2-weight { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 6px; }
+#mobility-lab .co2-weight .co2-modes { margin: 0; }
+#mobility-lab .co2-ranking col, #mobility-lab .co2-ranking :is(th, td) { vertical-align: middle; }
+#mobility-lab .co2-ranking thead th { font-size: 11px; color: var(--ink-2); }
+#mobility-lab .co2-ranking :is(thead th:nth-child(1), td:first-child) { width: 22px; text-align: left; color: var(--ink-2); }
+#mobility-lab .co2-ranking thead th:nth-child(2) { width: auto; text-align: left; }
+#mobility-lab .co2-ranking :is(thead th:nth-child(3), thead th:nth-child(4)) { width: 58px; }
+#mobility-lab .co2-ranking thead th:last-child { width: 62px; }
+#mobility-lab .co2-street { display: block; max-width: 100%; border: 0; padding: 0; background: none; color: var(--ink); font: inherit; font-weight: 600; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
+#mobility-lab .co2-street:hover { text-decoration: underline; }
+#mobility-lab .co2-cls { display: block; font-size: 11px; color: var(--ink-3); }
+#mobility-lab .more.co2-close { padding: 4px 8px; min-height: 28px; text-align: center; width: 100%; }
 #mobility-lab .plan-table caption { text-align: left; font-size: 12px; color: var(--ink-2); padding-bottom: 3px; }
 #mobility-lab .plan-table :is(th, td) { padding: 3px 4px; text-align: right; border-top: 1px solid var(--line); font-weight: 400; }
 #mobility-lab .plan-table :is(th[scope="row"], thead th:first-child) { text-align: left; }
@@ -570,12 +594,15 @@ button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-v
     <button id="cloud-focus" type="button">Centre tile</button>
   </div>
 
+  <div class="co2-total glass" id="co2-total" role="status" aria-live="polite" hidden></div>
+
   <div class="leftcol">
   <nav class="rail glass" aria-label="View tools">
     <button id="t-legend" title="Legend and building model" aria-label="Legend and building model" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/></svg></button>
     <button id="t-corridor" title="Corridor" aria-label="Corridor" aria-pressed="false" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3c0 5 12 5 12 9s-12 4-12 9"/><circle cx="6" cy="3" r=".9"/><circle cx="6" cy="21" r=".9"/></svg></button>
     <button id="t-traffic" title="Traffic" aria-label="Traffic" aria-pressed="false" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 17h14M5 17v2M19 17v2M4 13l2-6h12l2 6zM4 13h16v4H4z"/><circle cx="7.5" cy="15" r=".6"/><circle cx="16.5" cy="15" r=".6"/></svg></button>
     <button id="t-people" title="People walking on the pavements (modelled PM flows)" aria-label="Pedestrians" aria-pressed="false" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="13" cy="4.5" r="1.8"/><path d="m9 21 2.5-6.5L14 17v4M11.5 14.5 12.5 9l-3 2v3M12.5 9l3 3.5 2.5 1"/></svg></button>
+    <button id="t-2d" title="2D map view of the simulator" aria-label="2D map view" aria-pressed="false"><b class="t2d-label">2D</b></button>
     <button id="t-plan" title="2D street map: plan streets and run traffic (from this spot)" aria-label="2D street map" aria-pressed="false" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M3 6.5 9 4l6 2.5L21 4v13.5L15 20l-6-2.5L3 20z" opacity=".55"/><text class="plan2d-glyph" x="12" y="15.6" text-anchor="middle" fill="currentColor" stroke="none">2D</text></svg></button>
     <button id="t-bare" title="Hide the interface (H)" aria-label="Hide the interface" aria-keyshortcuts="h"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18"/><path d="M10.6 5.1A9.8 9.8 0 0 1 12 5c5 0 8.7 4.3 9.8 7-.4 1-1.2 2.3-2.4 3.6M6.2 6.3C4.3 7.6 2.9 9.5 2.2 12c1.1 2.7 4.8 7 9.8 7 1.7 0 3.2-.5 4.6-1.2"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg></button>
     <details class="tool-menu" id="tool-menu">
@@ -588,7 +615,6 @@ button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-v
     <button id="t-canopy" aria-label="Canopy evidence" aria-pressed="false" aria-controls="p-canopy" hidden><span>Canopy evidence</span></button>
     <button id="t-granite" aria-label="Facade estimate" aria-pressed="false" aria-controls="p-granite" hidden><span>Facade estimate</span></button>
     <button id="t-reset" title="Reset view" aria-label="Reset view"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg><span>Reset view</span></button>
-    <button id="t-2d" title="Top-down view" aria-label="Top-down view" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M9 4 3 6v14l6-2 6 2 6-2V4l-6 2z"/><path d="M9 4v14M15 6v14"/></svg><span>Top-down view</span></button>
     <button id="t-sat" title="Satellite view" aria-label="Satellite view" aria-pressed="false" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m3 16 5-5 4 4 3-3 6 6"/><circle cx="15.5" cy="9" r="1.5"/></svg><span>Satellite view</span></button>
     <select id="sat-source" aria-label="Satellite imagery date" hidden></select>
     <button id="t-kpis" title="All KPIs table" aria-label="All KPIs table" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg><span>All KPIs</span></button>
@@ -714,6 +740,8 @@ const ui = { lens: 'observed', horizon: 2, selected: null, highlight: null, scen
   canopyReview: false, canopyCandidate: null, graniteOverlay: false, granitePanel: false,
   roadTool: null, closedRoads: new Set(), crashes: new Set(), crashSites: new Map(), planning: new Map(), selectedRoad: null, planSearch: '',
   addedLanes: new Map(), laneRevision: 0,
+  // Green layer of the CO2 each street's traffic emits (viewer_co2.js); off until asked for.
+  co2: false,
   // Light traffic: SUMO runs as usual but no cars are sent or drawn; roads shade red by stuck cars.
   lightTraffic: new URLSearchParams(location.search).get('light') === '1' };
 
@@ -1545,7 +1573,7 @@ function drawFx() {
   if (!deckgl || plan2d.hidden) return;
   const now = performance.now();
   refreshCameraGeometry(now);
-  deckgl.setProps({ layers: plan2dFlatten([...baseLayers, ...streetDetailLayers(), ...intersectionDetailLayers(), ...planningLayers(), ...carLayers(now), ...pedestrianLayers(now), ...mobilityLayers(), ...osmPlaceLayers(), ...facilityLayers()]) });
+  deckgl.setProps({ layers: topDownLayers(plan2dFlatten([...baseLayers, ...streetDetailLayers(), ...intersectionDetailLayers(), ...co2Layers(), ...planningLayers(), ...carLayers(now), ...pedestrianLayers(now), ...mobilityLayers(), ...osmPlaceLayers(), ...facilityLayers()])) });
 }
 function animate() {
   cancelAnimationFrame(fxRaf);
@@ -3611,12 +3639,47 @@ function focusPoints(points) {
   const cam = map.cameraForBounds([[w - padX, s - padY], [e + padX, n + padY]], { padding: 60, bearing: map.getBearing() });
   if (cam) map.easeTo({ ...cam, pitch: 68, bearing: map.getBearing(), duration: 1400 });
 }
+// 2D: the same simulator seen straight down and north up, its buildings flat on their footprints.
+// Roof layers sit at roof height, so they are hidden rather than flattened.
+function topDownLayers(list) {
+  if (!ui.topDown) return list;
+  return list.map((l) => {
+    if (!l) return l;
+    if (/roof/i.test(l.id)) return l.clone({ visible: false });
+    return l.props.extruded ? l.clone({ extruded: false }) : l;
+  });
+}
+function setTopDown(on) {
+  ui.topDown = on;
+  const button = $('t-2d');
+  button.setAttribute('aria-pressed', String(on));
+  // The switch names the view it goes to.
+  button.querySelector('.t2d-label').textContent = on ? '3D' : '2D';
+  button.title = on ? '3D city view' : '2D map view';
+  button.setAttribute('aria-label', button.title);
+  if (map) {
+    map.setMaxPitch(on ? 0 : 75);
+    for (const h of [map.dragRotate, map.touchPitch]) on ? h.disable() : h.enable();
+    on ? map.touchZoomRotate.disableRotation() : map.touchZoomRotate.enableRotation();
+    map.easeTo({ pitch: on ? 0 : homePitch(), bearing: on ? 0 : -20, duration: 600 });
+  } else {
+    const vp = deckgl.getViewports()[0];
+    deckgl.setProps({
+      controller: { dragRotate: !on, touchRotate: !on, inertia: 250 },
+      initialViewState: { longitude: vp.longitude, latitude: vp.latitude, zoom: vp.zoom, pitch: on ? 0 : home.pitch,
+        bearing: on ? 0 : home.bearing, maxPitch: on ? 0 : 75, maxZoom: 20, transitionDuration: 600,
+        transitionInterpolator: new deck.LinearInterpolator(['pitch', 'bearing']) },
+    });
+  }
+  render();
+}
 function flyTo(update) {
+  if (ui.topDown) update = { ...update, pitch: 0, bearing: 0 };
   if (map) {
     if (home) map.easeTo({ ...home, ...update, duration: 700 });
     return;
   }
-  deckgl.setProps({ initialViewState: { ...home, maxPitch: 75, ...update, transitionDuration: 650, transitionInterpolator: new deck.LinearInterpolator(['pitch', 'bearing', 'zoom', 'longitude', 'latitude']) } });
+  deckgl.setProps({ initialViewState: { ...home, maxPitch: ui.topDown ? 0 : 75, ...update, transitionDuration: 650, transitionInterpolator: new deck.LinearInterpolator(['pitch', 'bearing', 'zoom', 'longitude', 'latitude']) } });
 }
 
 function probRows(p, compare, current) {
@@ -3637,7 +3700,7 @@ function roadTip(tip, { r, i }, x, y) {
     ${ui.roadTool === 'lane' ? `<div class="s" style="margin:4px 0;color:rgb(40,150,80);font-weight:600">${(r.added ?? 0) < MAX_ADDED_LANES ? `Click to add a lane: ${roadLanes(r)} → ${laneText(r, roadLanes(r) + 1)}` : 'Lane limit reached for this road'}</div>` : ''}
     <div class="s" style="margin:6px 0 0">${closed ? 'Closed' : `${Math.round(r.speed[ui.hour] * slowOf(impact, i))} km/h at ${hourLabel(ui.hour)}${jam ? ` (normally ${r.speed[ui.hour]}; detour traffic)` : ''} · fastest ${r.free} km/h`}</div>
     ${q !== null ? `<div class="s">About ${q.toLocaleString()} vehicles an hour ${r.oneway ? 'in its direction' : 'each way'} (estimate from its class and lanes)</div>` : ''}
-    <div class="s">Historical speeds · ${esc(DATA.traffic.period)}${impact ? ' · illustrative impact' : ''}</div><div class="s">${r.est ? 'Few readings: speeds borrowed from its road class' : `${r.n.toLocaleString()} probe readings`}</div>`;
+    <div class="s">Historical speeds · ${esc(DATA.traffic.period)}${impact ? ' · illustrative impact' : ''}</div><div class="s">${r.est ? 'Few readings: speeds borrowed from its road class' : `${r.n.toLocaleString()} probe readings`}</div>${co2TipHtml(i)}`;
   tip.hidden = false;
   const w = tip.offsetWidth, h = tip.offsetHeight;
   tip.style.left = `${Math.min(x + 16, innerWidth - w - 10)}px`;
@@ -4181,7 +4244,7 @@ function wire() {
   });
   $('tool-menu').addEventListener('click', (e) => { if (e.target.closest('button')) $('tool-menu').open = false; });
   document.addEventListener('click', (e) => { if (!e.target.closest('#tool-menu')) $('tool-menu').open = false; });
-  $('t-reset').onclick = () => { ui.topDown = false; $('t-2d').setAttribute('aria-pressed', 'false'); flyTo({}); };
+  $('t-reset').onclick = () => flyTo({});
   $('t-shadows').setAttribute('aria-pressed', String(ui.shadows));
   $('t-status').setAttribute('aria-pressed', String(ui.statusColours));
   $('t-status').onclick = () => { ui.statusColours = !ui.statusColours; $('t-status').setAttribute('aria-pressed', String(ui.statusColours)); renderLegend(); render(); };
@@ -4189,7 +4252,9 @@ function wire() {
   $('t-granite').onclick = () => setGranitePreview(!ui.granitePanel);
   $('t-shadows').onclick = () => { shadowAuto = false; ui.shadows = !ui.shadows; $('t-shadows').setAttribute('aria-pressed', String(ui.shadows)); $('t-shadows').title = ''; render(); };
   watchShadowFrames();
-  $('t-2d').onclick = () => { ui.topDown = !ui.topDown; $('t-2d').setAttribute('aria-pressed', String(ui.topDown)); flyTo(ui.topDown ? { pitch: 0, bearing: 0 } : {}); };
+  $('t-2d').onclick = () => setTopDown(!ui.topDown);
+  // Keys 2 and 3 switch to the flat map and back to the city.
+  addEventListener('keydown', (e) => { if (!e.target.closest?.('input, textarea, select') && (e.key === '2' || e.key === '3')) setTopDown(e.key === '2'); });
   $('t-sat').onclick = () => setSatellite(!ui.satellite);
   // Picking a date switches the satellite view on with that imagery.
   $('sat-source').onchange = (e) => setSatellite(true, Number(e.target.value));

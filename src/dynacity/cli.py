@@ -24,6 +24,7 @@ files rather than in-process state:
     build-links     → exact walking-distance blocks for reviewed links on an access model (.npz + report)
     search-joint    → exact optimum and greedy/NSGA-II/Bayesian optimisation for land uses plus links (.json, .md)
     run-plan        → a street plan in SUMO against a paired baseline (.json), without the viewer
+    street-co2      → tailpipe CO2 a street closed to cars (or EV-only) removes, net of detours (.json)
     freeze-evidence → registry JSON → content-hashed EvidenceBundle
     compile-scenario→ planner prose → checked ScenarioSpec + audit trail
     train           → ModelBundle + sibling .metrics.json
@@ -567,9 +568,15 @@ def command_refine_beirut001_alignment(args: argparse.Namespace) -> None:
     print(f"refined pack -> {args.output}; report -> {args.report}")
 
 
-def _traffic_view(traffic: TrafficModel, pack_path: str | None) -> dict:
+def _traffic_view(traffic: TrafficModel, pack_path: str | None, population: str | None = None) -> dict:
     """The viewer's roads, with bridge decks at their Beirut 001 height where the pack has them."""
     view = traffic_payload(traffic)
+    from .emissions import road_co2_view
+    from .residents import street_view
+    # Tonnes of CO2 a year each road's traffic emits, for the page's green layer.
+    view["co2"] = road_co2_view(traffic)
+    # Streets to rank for pedestrianising, with the people living along each when --street-population is given.
+    view["streets"] = street_view(traffic, population)
     if pack_path and traffic.level is not None:
         from .beirut001_pack import Beirut001Pack, bridge_decks
         decks = bridge_decks(Beirut001Pack.load(pack_path), traffic)
@@ -1102,6 +1109,46 @@ def command_run_plan(args: argparse.Namespace) -> None:
         print(f"warning: {warning}")
 
 
+def command_street_co2(args: argparse.Namespace) -> None:
+    from .emissions import CHARGING_G_PER_KWH, LEBANON_FLEET, ClosureSettings, ev_share_curve, street_co2_change, street_roads
+    from .traffic import TrafficModel
+
+    model = TrafficModel.load(args.traffic)
+    area = None
+    if args.corridor:
+        from .corridor import Corridor
+        area = Corridor.load(args.corridor, model.crs, args.corridor_buffer_m).area
+    roads = street_roads(model, args.street, area)
+    if not roads:
+        raise SystemExit(f"no road named like {args.street} in {args.traffic}" + (" within the corridor" if area else ""))
+    charging = CHARGING_G_PER_KWH.get(args.charging)
+    if charging is None:
+        try:
+            charging = float(args.charging)
+        except ValueError:
+            raise SystemExit(f"--charging is one of {sorted(CHARGING_G_PER_KWH)} or g CO2 per kWh") from None
+    fleet = tuple(tuple(row) for row in _json(args.fleet)) if args.fleet else LEBANON_FLEET
+    settings = ClosureSettings(
+        admitted_share=args.ev_share if args.scenario == "ev-only" else 0.0,
+        evaporation=tuple(args.evaporation) if args.evaporation else ClosureSettings.evaporation,
+        through_share=args.through_share, fleet=fleet, charging_g_per_kwh=charging,
+        count_vph=args.count_vph, count_hour=args.count_hour,
+    )
+    result = street_co2_change(model, roads, settings)
+    result["scenario"] = args.scenario
+    if args.scenario == "ev-only":
+        result["ev_share_curve"] = ev_share_curve(model, roads, args.curve or (0.01, 0.1, 0.25, 0.5, 0.75, 1.0), settings)
+    destination = Path(args.output)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(json.dumps(result, indent=1, ensure_ascii=False), encoding="utf-8")
+    print(f"{', '.join(result['street'])}: {result['km']} km, {result['baseline_t_per_year']} t CO2 a year -> {args.output}")
+    for row in result["scenarios"]:
+        print(f"  {args.scenario}, {row['evaporation']:.0%} of trips gone: net {row['net_change_t_per_year']:+} t a year "
+              f"({row['net_change_pct_of_street']:+}% of the street's CO2)")
+    for note in result["notes"]:
+        print(f"note: {note}")
+
+
 def _business_as_usual(engine: ForecastEngine, snapshot: UrbanStateSnapshot) -> ForecastResult:
     return engine.forecast(ForecastRequest(
         snapshot=snapshot,
@@ -1177,7 +1224,7 @@ def command_serve(args: argparse.Namespace) -> None:
         )
         payload = build_viewer_payload(
             collection, snapshot, baseline, api=True, basemap=args.basemap,
-            traffic=_traffic_view(traffic, args.beirut001) if traffic is not None else None,
+            traffic=_traffic_view(traffic, args.beirut001, getattr(args, "street_population", None)) if traffic is not None else None,
             landscape=landscape, facilities=_facilities_view(args.facilities, focus),
         )
         if viewer_terrain is not None:
@@ -1587,6 +1634,23 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--output", required=True)
     run.set_defaults(func=command_run_plan)
 
+    co2 = subparsers.add_parser("street-co2", help="tailpipe CO2 a street closed to cars, or open to EVs only, removes, net of detours")
+    co2.add_argument("--traffic", required=True, help="traffic model from build-traffic")
+    co2.add_argument("--street", required=True, action="append", help="part of the OSM street name; repeat for spellings")
+    co2.add_argument("--scenario", choices=("pedestrian", "ev-only"), default="pedestrian")
+    co2.add_argument("--corridor", help="GeoJSON line; only the street's roads within its buffer are closed")
+    co2.add_argument("--corridor-buffer-m", type=float, default=250.0)
+    co2.add_argument("--count-vph", type=float, help="measured vehicles/h per direction on the street, to rescale its volumes")
+    co2.add_argument("--count-hour", type=int, default=8)
+    co2.add_argument("--evaporation", type=float, nargs="+", help="shares of trips that disappear (default 0 0.11 0.25)")
+    co2.add_argument("--through-share", type=float, default=1.0, help="share of the street's cars driving its whole length")
+    co2.add_argument("--ev-share", type=float, default=0.01, help="EV-only: share of today's cars that are electric")
+    co2.add_argument("--curve", type=float, nargs="+", help="EV-only: EV shares to report the change at")
+    co2.add_argument("--charging", default="generator", help="generator, edl, solar, or g CO2 per kWh")
+    co2.add_argument("--fleet", help="JSON list of [fuel, Euro step, share]; default Lebanon's 2012 registered cars")
+    co2.add_argument("--output", required=True)
+    co2.set_defaults(func=command_street_co2)
+
     train = subparsers.add_parser("train")
     train.add_argument("--panel", required=True)
     train.add_argument("--output", required=True)
@@ -1666,6 +1730,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--granite-overlay", help="private corridor bundle manifest; estimated panels, off by default")
     serve.add_argument("--granite-parent", help="matching parent snapshot; required with --granite-overlay")
     serve.add_argument("--facilities", help="build-facilities output: the Key buildings view (public services) on the map")
+    serve.add_argument("--street-population", help="HRSL population GeoTIFF (or its zip): residents along each "
+                       "street, to rank streets for pedestrianising (needs rasterio)")
     serve.add_argument("--corridor", help="GeoJSON line to focus on (e.g. Al Masar al Akhdar); every input is cut to its buffer")
     serve.add_argument("--population", help="WorldPop residents file from scripts/prepare_planner_context.py; the /planner page then shows residents near streets")
     serve.add_argument("--places", help="Overture places file from scripts/prepare_planner_context.py; the /planner page then shows shops and services on streets")
