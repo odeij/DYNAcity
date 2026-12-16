@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StairWhere Corridor Check</title>
+<style>
+:root {
+  --bg: #f6f5f1; --panel: #ffffff; --ink: #1d2327; --muted: #5d676e; --line: #d9dcd6;
+  --car: #4a4f55; --ped: #1f8a5b; --corr: #c2410c; --accent: #2563eb;
+  --c-level: #64748b; --c-ramp: #0e9f6e; --c-stair: #2563eb; --c-stair_turns: #7c3aed;
+  --c-too_steep: #dc2626; --c-blocked: #9ca3af;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #14171a; --panel: #1c2024; --ink: #e6e8ea; --muted: #9aa3aa; --line: #2e343a;
+    --car: #c9ced3; --ped: #4ade80; --corr: #fb923c; --accent: #60a5fa;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+  font: 14px/1.45 "Inter", "Segoe UI", system-ui, -apple-system, sans-serif; }
+header { padding: 16px 20px 8px; }
+h1 { font-size: 20px; margin: 0 0 4px; font-weight: 650; }
+.sub { color: var(--muted); max-width: 980px; }
+.grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(320px, 1fr); gap: 14px; padding: 10px 20px 20px; }
+@media (max-width: 900px) { .grid { grid-template-columns: 1fr; padding: 10px 16px 16px; } header { padding: 14px 16px 6px; } }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; min-width: 0; }
+.card h2 { font-size: 14px; margin: 0 0 8px; font-weight: 650; }
+#map { width: 100%; height: 72vh; min-height: 420px; display: block; cursor: grab; background: #aac6de; border-radius: 6px; touch-action: none; }
+#map:active { cursor: grabbing; }
+.legend, .filters { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12.5px; color: var(--muted); margin-top: 8px; }
+.sw { display: inline-block; width: 14px; height: 4px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
+.filters label { cursor: pointer; user-select: none; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; margin-bottom: 10px; }
+.stat { border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+.stat b { display: block; font-size: 18px; font-variant-numeric: tabular-nums; }
+.stat span { color: var(--muted); font-size: 12px; }
+svg text { font-family: inherit; }
+.chart { width: 100%; height: 230px; display: block; }
+select { font: inherit; padding: 2px 6px; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+tbody tr { cursor: pointer; }
+tbody tr:hover, tbody tr.sel { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.tablewrap { max-height: 300px; overflow: auto; }
+.pill { display: inline-block; padding: 0 7px; border-radius: 9px; color: #fff; font-size: 11.5px; }
+.note { color: var(--muted); font-size: 12.5px; }
+#detail dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 6px 0 0; font-size: 13px; }
+#detail dt { color: var(--muted); }
+#detail dd { margin: 0; font-variant-numeric: tabular-nums; }
+.full { grid-column: 1 / -1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>StairWhere: can stairs join streets and pedestrian ways along the corridor?</h1>
+  <div class="sub" id="sub"></div>
+</header>
+<div class="grid">
+  <div class="card">
+    <h2>Relief, walkable network and candidate links</h2>
+    <svg id="map"></svg>
+    <div class="legend" id="legend"></div>
+    <div class="filters" id="filters"></div>
+  </div>
+  <div style="display:flex;flex-direction:column;gap:14px;min-width:0">
+    <div class="card">
+      <div class="stats" id="stats"></div>
+      <div class="note" id="rules"></div>
+    </div>
+    <div class="card" id="detail">
+      <h2>Cross-section</h2>
+      <div class="note">Pick a candidate on the map or in the table.</div>
+    </div>
+  </div>
+  <div class="card full">
+    <h2>Long profile along the corridor
+      <select id="part"></select>
+    </h2>
+    <svg class="chart" id="profile"></svg>
+    <div class="legend">
+      <span><span class="sw" style="background:var(--corr)"></span>ground under the rail-bed line</span>
+      <span><span class="sw" style="background:var(--corr);opacity:.25;height:10px"></span>ground range across the line (±20 m): a wide band means a slope the 10 m cells cannot resolve, so the rail-bed level there is uncertain</span>
+      <span><span class="sw" style="background:var(--car);height:8px;width:8px;border-radius:50%"></span>street nodes within 60 m</span>
+      <span><span class="sw" style="background:var(--ped);height:8px;width:8px;border-radius:50%"></span>pedestrian-only nodes within 60 m</span>
+      <span>Marker size shrinks with distance from the line. Hover the chart to locate it on the map.</span>
+    </div>
+  </div>
+  <div class="card full">
+    <h2>Candidates (one per 40 m, longest walk saved first; rail-bed pieces with no route today last)</h2>
+    <div class="tablewrap"><table id="table"></table></div>
+  </div>
+</div>
+<script>
+const D = /*__DATA__*/null;
+const NS = 'http://www.w3.org/2000/svg';
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const el = (tag, attrs = {}, parent) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; };
+const fmt = (v, d = 1) => v == null ? '–' : Number(v).toFixed(d);
+const CLASS_LABEL = { level: 'Level path', ramp: 'Ramp fits', stair: 'Stair fits', stair_turns: 'Stair with turns', too_steep: 'Too steep', blocked: 'Blocked by building' };
+const ccol = c => css('--c-' + c);
+
+const [ex0, ey0, ex1, ey1] = D.relief.extent;
+const H = ey1; // svg y = H - northing
+const P = ([x, y]) => `${(x - ex0).toFixed(1)},${(H - y).toFixed(1)}`;
+const path = pts => 'M' + pts.map(P).join('L');
+
+document.getElementById('sub').textContent =
+  `${D.meta.corridor} · ${D.meta.buffer_m} m either side · ground: ${D.meta.ground} · ` +
+  `pairs of one street node and one pedestrian-only node, ${D.meta.min_gap_m}–${D.meta.max_gap_m} m apart in a straight line, ` +
+  `at least ${D.meta.min_rise_m} m apart in height, and ${D.meta.ratio}× or more farther along the network. Map-based: every candidate needs a field check.`;
+
+// ---- stats ----
+const S = document.getElementById('stats');
+const stat = (v, t) => { const d = document.createElement('div'); d.className = 'stat'; d.innerHTML = `<b>${v}</b><span>${t}</span>`; S.appendChild(d); };
+stat(D.counts.close_but_far_pairs ?? 0, 'close-but-far pairs');
+stat(D.counts.candidates ?? 0, 'candidates after spacing');
+stat(D.counts.pairs_on_unjoined_osm_ways ?? 0, 'pairs left out: OSM way not joined to the network');
+stat(D.counts.heights_uncertain ?? 0, `candidates with an end on ground steeper than ${Math.round(D.rules.steep_ground * 100)}%: height uncertain`);
+for (const c of D.classes) stat(D.counts.by_class?.[c] ?? 0, CLASS_LABEL[c]);
+const r = D.rules;
+document.getElementById('rules').innerHTML =
+  `Stair: risers ≤ ${r.riser_m * 1000} mm, going ≥ ${r.tread_m * 1000} mm, a ${r.landing_m} m landing every ${r.risers_per_flight} risers. ` +
+  `Ramp: 1:${Math.round(1 / r.ramp_grade)} with landings. Under ${r.level_m} m: a plain path. "Stair with turns" fits if it folds back up to twice. ` +
+  `Common international values; check against the Lebanese code. Heights from ${D.relief.contour_m} m-contour ground cells of about 10 m: a wall or embankment narrower than that is smoothed.`;
+
+// ---- map ----
+const svg = document.getElementById('map');
+const W = ex1 - ex0, HH = ey1 - ey0;
+let view = { x: 0, y: 0, w: W, h: HH };
+const setView = () => svg.setAttribute('viewBox', `${view.x} ${view.y} ${view.w} ${view.h}`);
+svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+setView();
+el('image', { href: 'data:image/png;base64,' + D.relief.png, x: 0, y: 0, width: W, height: HH, preserveAspectRatio: 'none' }, svg);
+const gB = el('g', { fill: 'rgba(40,40,40,.16)', stroke: 'rgba(30,30,30,.35)', 'stroke-width': .4 }, svg);
+for (const b of D.buildings) el('path', { d: path(b) + 'Z' }, gB);
+el('path', { d: path(D.area) + 'Z', fill: 'none', stroke: '#fff', 'stroke-width': 2, 'stroke-dasharray': '6 5', opacity: .8 }, svg);
+const gW = el('g', { fill: 'none', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, svg);
+for (const w of D.ways) {
+  if (w.k === 'o') continue;
+  el('path', { d: path(w.p), stroke: w.k === 'c' ? css('--car') : css('--ped'), 'stroke-width': w.k === 'c' ? 2.4 : 1.6,
+    'stroke-dasharray': w.st ? '1.5 1.5' : '', opacity: w.k === 'c' ? .75 : .95 }, gW);
+}
+for (const c of D.corridor) el('path', { d: path(c), fill: 'none', stroke: css('--corr'), 'stroke-width': 4, opacity: .85, 'stroke-dasharray': '10 4' }, svg);
+const gC = el('g', {}, svg);
+const marker = el('circle', { r: 7, fill: 'none', stroke: '#000', 'stroke-width': 2.5, visibility: 'hidden' }, svg);
+const shown = new Set(D.classes.filter(c => c !== 'level'));
+const candEls = new Map();
+let selected = null;
+function drawCandidates() {
+  gC.innerHTML = '';
+  candEls.clear();
+  for (const c of D.candidates) {
+    if (!shown.has(c.class)) continue;
+    const g = el('g', { style: 'cursor:pointer' }, gC);
+    const sel = selected && selected.id === c.id;
+    el('path', { d: path([c.car_xy, c.pedestrian_xy]), stroke: '#fff', 'stroke-width': sel ? 9 : 6, 'stroke-linecap': 'round' }, g);
+    el('path', { d: path([c.car_xy, c.pedestrian_xy]), stroke: ccol(c.class), 'stroke-width': sel ? 6 : 3.6, 'stroke-linecap': 'round' }, g);
+    el('circle', { cx: c.car_xy[0] - ex0, cy: H - c.car_xy[1], r: 3, fill: css('--car'), stroke: '#fff', 'stroke-width': 1 }, g);
+    el('circle', { cx: c.pedestrian_xy[0] - ex0, cy: H - c.pedestrian_xy[1], r: 3, fill: css('--ped'), stroke: '#fff', 'stroke-width': 1 }, g);
+    const t = el('title', {}, g); t.textContent = `${c.id}: ${CLASS_LABEL[c.class]}, ${fmt(c.rise_m)} m over ${fmt(c.gap_m)} m`;
+    g.addEventListener('click', e => { e.stopPropagation(); select(c, false); });
+    candEls.set(c.id, g);
+  }
+}
+
+// pan and zoom
+let drag = null;
+svg.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY, v: { ...view } }; svg.setPointerCapture(e.pointerId); });
+svg.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const k = view.w / svg.clientWidth;
+  const kk = Math.max(view.w / svg.clientWidth, view.h / svg.clientHeight);
+  view.x = drag.v.x - (e.clientX - drag.x) * kk; view.y = drag.v.y - (e.clientY - drag.y) * kk; setView();
+});
+svg.addEventListener('pointerup', () => { drag = null; });
+svg.addEventListener('wheel', e => {
+  e.preventDefault();
+  const pt = svg.createSVGPoint(); pt.x = e.clientX; pt.y = e.clientY;
+  const p = pt.matrixTransform(svg.getScreenCTM().inverse());
+  const f = Math.exp(e.deltaY * 0.0015);
+  view.w = Math.min(Math.max(view.w * f, 60), W * 1.5); view.h = view.w * HH / W;
+  view.x = p.x - (p.x - view.x) * (view.w / (view.w / f)) ; view.y = p.y - (p.y - view.y) * (view.h / (view.h / f));
+  setView();
+}, { passive: false });
+function zoomTo(xy, size = 260) {
+  view.w = size; view.h = size * HH / W; view.x = xy[0] - ex0 - view.w / 2; view.y = H - xy[1] - view.h / 2; setView();
+}
+
+// legend and filters
+const L = document.getElementById('legend');
+L.innerHTML = `<span><span class="sw" style="background:var(--car)"></span>street cars use</span>
+<span><span class="sw" style="background:var(--ped)"></span>pedestrian-only way (dotted: steps)</span>
+<span><span class="sw" style="background:var(--corr)"></span>Al Masar al Akhdar (rail bed, planned walkway)</span>
+<span>Tint ${D.relief.z_range[0]}–${D.relief.z_range[1]} m, contours every ${D.relief.contour_m} m (bold every ${D.relief.contour_m * 5} m). Drag to pan, wheel to zoom.</span>`;
+const F = document.getElementById('filters');
+for (const c of D.classes) {
+  const lab = document.createElement('label');
+  lab.innerHTML = `<input type="checkbox" ${shown.has(c) ? 'checked' : ''}> <span class="sw" style="background:${ccol(c)};height:6px"></span>${CLASS_LABEL[c]} (${D.counts.by_class?.[c] ?? 0})`;
+  lab.title = D.class_notes[c];
+  lab.querySelector('input').addEventListener('change', e => { e.target.checked ? shown.add(c) : shown.delete(c); drawCandidates(); drawTable(); });
+  F.appendChild(lab);
+}
+
+// ---- table ----
+const T = document.getElementById('table');
+function drawTable() {
+  const rows = D.candidates.filter(c => shown.has(c.class));
+  T.innerHTML = `<thead><tr><th>Id</th><th>Fits</th><th>Plan m</th><th>Rise m</th><th>Grade</th><th>Stair run m</th><th>Network m</th><th>Saved ≥ m</th><th>Residents 200 m</th><th>Heights</th><th>Ground</th></tr></thead>`;
+  const tb = document.createElement('tbody');
+  for (const c of rows) {
+    const tr = document.createElement('tr');
+    if (selected && selected.id === c.id) tr.className = 'sel';
+    tr.innerHTML = `<td>${c.id}${c.pedestrian_on === 'corridor' ? ' ·rail bed' : ''}</td><td><span class="pill" style="background:${ccol(c.class)}">${CLASS_LABEL[c.class]}</span></td>
+      <td>${fmt(c.gap_m)}</td><td>${fmt(c.rise_m)}</td><td>${fmt(c.grade * 100, 0)}%</td><td>${fmt(c.stair_run_m)}</td><td>${c.today === 'no_route' ? 'no route' : c.network_m == null ? '> 2 km' : fmt(c.network_m, 0)}</td>
+      <td>${fmt(c.saved_at_least_m, 0)}</td><td>${c.residents_nearby ?? '–'}</td><td>${c.heights_uncertain ? '⚠ uncertain' : 'ok'}</td><td>${c.ground_source}</td>`;
+    tr.addEventListener('click', () => select(c, true));
+    tb.appendChild(tr);
+  }
+  T.appendChild(tb);
+}
+
+// ---- cross-section ----
+function select(c, zoom) {
+  selected = c; drawCandidates(); drawTable();
+  if (zoom) zoomTo([(c.car_xy[0] + c.pedestrian_xy[0]) / 2, (c.car_xy[1] + c.pedestrian_xy[1]) / 2]);
+  const box = document.getElementById('detail');
+  box.innerHTML = `<h2>Cross-section · ${c.id} <span class="pill" style="background:${ccol(c.class)}">${CLASS_LABEL[c.class]}</span></h2>
+    <svg class="chart" id="xs" style="height:200px"></svg>
+    <div class="note">${D.class_notes[c.class]}</div>
+    <dl>
+      <dt>Street end</dt><dd>${fmt(c.car_z_m)} m</dd>
+      <dt>Pedestrian end</dt><dd>${fmt(c.pedestrian_z_m)} m (${c.pedestrian_on === 'corridor' ? 'rail-bed walkway, planned' : 'OSM pedestrian way'})</dd>
+      <dt>Rise over plan length</dt><dd>${fmt(c.rise_m)} m over ${fmt(c.gap_m)} m (${fmt(c.grade * 100, 0)}%)</dd>
+      <dt>Stair / ramp needs</dt><dd>${fmt(c.stair_run_m)} m / ${fmt(c.ramp_run_m)} m of plan length</dd>
+      <dt>Walk today</dt><dd>${c.today === 'no_route' ? 'no route: this rail-bed piece meets no street yet' : c.network_m == null ? 'over 2 km' : fmt(c.network_m, 0) + ' m'}${c.today === 'no_route' ? '' : '; saves at least ' + fmt(c.saved_at_least_m, 0) + ' m'}</dd>
+      <dt>Ground slope at ends</dt><dd>street ${fmt(c.car_ground_slope * 100, 0)}%, pedestrian ${fmt(c.pedestrian_ground_slope * 100, 0)}%${c.heights_uncertain ? ' ⚠ steep: 10 m cells blend walls, benches and cuttings into the slope, so these heights can be off by metres' : ''}</dd>
+      <dt>Ground departs</dt><dd>up to ${fmt(c.ground_departs_m)} m from the straight slope between the ends${c.ground_departs_m > 2 ? ' (a hump or dip: check on site)' : ''}</dd>
+      <dt>Buildings crossed</dt><dd>${c.buildings_crossed}</dd>
+      <dt>Residents within 200 m</dt><dd>${c.residents_nearby ?? '–'} (floor-area proxy)</dd>
+      <dt>Ground from</dt><dd>${c.ground_source}</dd>
+    </dl>`;
+  drawSection(document.getElementById('xs'), c);
+}
+function drawSection(s, c) {
+  const w = s.clientWidth || 400, h = s.clientHeight || 200, m = { l: 40, r: 12, t: 12, b: 28 };
+  const prof = c.profile_z, n = prof.length;
+  const xs = prof.map((_, i) => c.gap_m * i / (n - 1));
+  const zs = prof.filter(v => v != null).concat([c.car_z_m, c.pedestrian_z_m]);
+  let z0 = Math.min(...zs), z1 = Math.max(...zs);
+  const span = Math.max(z1 - z0, c.gap_m * 0.12, 4); const mid = (z0 + z1) / 2; z0 = mid - span * .65; z1 = mid + span * .65;
+  const X = v => m.l + (w - m.l - m.r) * v / c.gap_m, Y = v => m.t + (h - m.t - m.b) * (1 - (v - z0) / (z1 - z0));
+  el('rect', { x: 0, y: 0, width: w, height: h, fill: 'transparent' }, s);
+  const ground = prof.map((v, i) => v == null ? null : `${X(xs[i])},${Y(v)}`).filter(Boolean);
+  el('path', { d: `M${X(0)},${h - m.b}L${ground.join('L')}L${X(c.gap_m)},${h - m.b}Z`, fill: 'color-mix(in srgb, #a3794f 35%, transparent)', stroke: '#8a6440', 'stroke-width': 1.5 }, s);
+  // stair as drawn at its true slope from the lower end, folded if needed
+  const lowCar = c.car_z_m <= c.pedestrian_z_m;
+  const zLow = Math.min(c.car_z_m, c.pedestrian_z_m), zHigh = Math.max(c.car_z_m, c.pedestrian_z_m);
+  const run = Math.min(c.stair_run_m, c.gap_m), dir = lowCar ? 1 : -1, xStart = lowCar ? 0 : c.gap_m;
+  if (c.class !== 'level' && c.class !== 'blocked') {
+    const k = Math.ceil(c.stair_run_m / Math.max(c.gap_m, 1));
+    el('path', { d: `M${X(xStart)},${Y(zLow)}L${X(xStart + dir * run)},${Y(zLow + (zHigh - zLow) * run / c.stair_run_m)}`, stroke: ccol(c.class), 'stroke-width': 3, 'stroke-dasharray': k > 1 ? '5 3' : '' }, s);
+    if (k > 1) { const t = el('text', { x: X(c.gap_m / 2), y: m.t + 12, 'text-anchor': 'middle', 'font-size': 11, fill: css('--muted') }, s); t.textContent = `stair would fold ${k} times`; }
+  }
+  for (const [x, z, col, lab] of [[0, c.car_z_m, css('--car'), 'street'], [c.gap_m, c.pedestrian_z_m, css('--ped'), 'pedestrian']]) {
+    el('circle', { cx: X(x), cy: Y(z), r: 5, fill: col, stroke: '#fff', 'stroke-width': 1.5 }, s);
+    const t = el('text', { x: X(x) + (x ? -6 : 6), y: Y(z) - 8, 'text-anchor': x ? 'end' : 'start', 'font-size': 11, fill: css('--ink') }, s); t.textContent = `${lab} ${fmt(z)} m`;
+  }
+  axes(s, w, h, m, [0, c.gap_m], [z0, z1], 'm along the link', 'm');
+}
+function axes(s, w, h, m, [a0, a1], [z0, z1], xl, yl) {
+  const col = css('--muted');
+  el('line', { x1: m.l, x2: w - m.r, y1: h - m.b, y2: h - m.b, stroke: col }, s);
+  el('line', { x1: m.l, x2: m.l, y1: m.t, y2: h - m.b, stroke: col }, s);
+  const nice = (lo, hi, n) => { const st = Math.pow(10, Math.floor(Math.log10((hi - lo) / n))); const k = [1, 2, 5, 10].find(f => (hi - lo) / (st * f) <= n) * st; const out = []; for (let v = Math.ceil(lo / k) * k; v <= hi; v += k) out.push(+v.toFixed(6)); return out; };
+  for (const v of nice(a0, a1, 6)) { const x = m.l + (w - m.l - m.r) * (v - a0) / (a1 - a0); el('line', { x1: x, x2: x, y1: h - m.b, y2: h - m.b + 4, stroke: col }, s); const t = el('text', { x, y: h - m.b + 16, 'text-anchor': 'middle', 'font-size': 10.5, fill: col }, s); t.textContent = v; }
+  for (const v of nice(z0, z1, 5)) { const y = m.t + (h - m.t - m.b) * (1 - (v - z0) / (z1 - z0)); el('line', { x1: m.l, x2: w - m.r, y1: y, y2: y, stroke: col, opacity: .18 }, s); const t = el('text', { x: m.l - 5, y: y + 3.5, 'text-anchor': 'end', 'font-size': 10.5, fill: col }, s); t.textContent = v; }
+  const t = el('text', { x: w - m.r, y: h - 3, 'text-anchor': 'end', 'font-size': 10.5, fill: col }, s); t.textContent = xl;
+  const u = el('text', { x: 4, y: m.t + 2, 'font-size': 10.5, fill: col }, s); u.textContent = yl;
+}
+
+// ---- long profile ----
+const sel = document.getElementById('part');
+D.profiles.forEach((p, i) => { const o = document.createElement('option'); o.value = i; o.textContent = `${p.name} (${(p.length_m / 1000).toFixed(2)} km)`; sel.appendChild(o); });
+sel.addEventListener('change', drawProfile);
+function drawProfile() {
+  const s = document.getElementById('profile'); s.innerHTML = '';
+  const p = D.profiles[+sel.value]; if (!p) return;
+  const w = s.clientWidth || 800, h = s.clientHeight || 230, m = { l: 40, r: 12, t: 12, b: 28 };
+  const zs = p.z.filter(v => v != null).concat(p.nodes.map(n => n[1]), p.z_lo.filter(v => v != null), p.z_hi.filter(v => v != null));
+  const z0 = Math.floor(Math.min(...zs) - 1), z1 = Math.ceil(Math.max(...zs) + 1), L = p.length_m;
+  const X = v => m.l + (w - m.l - m.r) * v / L, Y = v => m.t + (h - m.t - m.b) * (1 - (v - z0) / (z1 - z0));
+  axes(s, w, h, m, [0, L], [z0, z1], 'm along the corridor', 'm');
+  for (const [at, z, off, car] of p.nodes) {
+    el('circle', { cx: X(at), cy: Y(z), r: Math.max(1.2, 3.6 - Math.abs(off) / 25), fill: car ? css('--car') : css('--ped'), opacity: .55 }, s);
+  }
+  const hiPts = p.s.map((v, i) => p.z_hi[i] == null ? null : `${X(v)},${Y(p.z_hi[i])}`).filter(Boolean);
+  const loPts = p.s.map((v, i) => p.z_lo[i] == null ? null : `${X(v)},${Y(p.z_lo[i])}`).filter(Boolean).reverse();
+  el('path', { d: 'M' + hiPts.concat(loPts).join('L') + 'Z', fill: css('--corr'), opacity: .18 }, s);
+  const d = p.s.map((v, i) => p.z[i] == null ? null : `${X(v)},${Y(p.z[i])}`).filter(Boolean);
+  el('path', { d: 'M' + d.join('L'), fill: 'none', stroke: css('--corr'), 'stroke-width': 2.5 }, s);
+  for (const c of D.candidates) {
+    if (c.pedestrian_on !== 'corridor' || !shown.has(c.class)) continue;
+    // nearest station on this part
+    let best = -1, bd = 1e9; p.xy.forEach((q, i) => { const dd = Math.hypot(q[0] - c.pedestrian_xy[0], q[1] - c.pedestrian_xy[1]); if (dd < bd) { bd = dd; best = i; } });
+    if (bd > 30) continue;
+    const at = p.s[Math.min(best * 4, p.s.length - 1)];
+    el('line', { x1: X(at), x2: X(at), y1: Y(c.pedestrian_z_m), y2: Y(c.car_z_m), stroke: ccol(c.class), 'stroke-width': 2.5 }, s);
+  }
+  const cursor = el('line', { y1: m.t, y2: h - m.b, stroke: css('--accent'), visibility: 'hidden' }, s);
+  s.onmousemove = e => {
+    const r = s.getBoundingClientRect(); const at = (e.clientX - r.left - m.l) / (w - m.l - m.r) * L;
+    if (at < 0 || at > L) return;
+    cursor.setAttribute('x1', X(at)); cursor.setAttribute('x2', X(at)); cursor.setAttribute('visibility', 'visible');
+    const q = p.xy[Math.min(Math.round(at / (p.s[1] - p.s[0]) / 4), p.xy.length - 1)];
+    marker.setAttribute('cx', q[0] - ex0); marker.setAttribute('cy', H - q[1]); marker.setAttribute('visibility', 'visible');
+  };
+  s.onmouseleave = () => { cursor.setAttribute('visibility', 'hidden'); marker.setAttribute('visibility', 'hidden'); };
+}
+
+drawCandidates(); drawTable(); drawProfile();
+const fromHash = D.candidates.find(c => c.id === decodeURIComponent(location.hash.slice(1)));
+if (fromHash) select(fromHash, true);
+window.addEventListener('resize', drawProfile);
+</script>
+</body>
+</html>

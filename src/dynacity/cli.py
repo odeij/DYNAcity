@@ -1147,6 +1147,47 @@ def command_run_plan(args: argparse.Namespace) -> None:
         print(f"warning: {warning}")
 
 
+def command_stair_check(args: argparse.Namespace) -> None:
+    from .access import homes_from_pack
+    from .beirut001_pack import Beirut001Pack
+    from .corridor import Corridor
+    from .stairs import build_network, candidates_geojson, propose_stairs, write_page
+    from .terrain import GroundModel, merge_ground
+    from .viewer import _utm_zone, lonlat_to_utm
+
+    corridor = Corridor.load(args.corridor, args.crs, args.corridor_buffer_m)
+    zone, north = _utm_zone(args.crs)
+    lines_xy = [np.asarray([lonlat_to_utm(lon, lat, zone, north) for lon, lat in line]) for line in corridor.lines]
+    ground = GroundModel.load(args.terrain)
+    ground_name = "Copernicus GLO-30 (filtered)"
+    pack = Beirut001Pack.load(args.beirut001) if args.beirut001 else None
+    if pack is not None and pack.ground is not None:
+        ground = merge_ground(pack.ground, ground, extrapolate_m=400.0)
+        ground_name = "Beirut 001 where it covers, GLO-30 elsewhere"
+    net = build_network(_json(args.network), corridor.area.buffer(args.network_margin_m), args.crs,
+                        corridor_lines_xy=None if args.no_corridor_walkway else lines_xy,
+                        corridor_joins=not args.no_corridor_joins)
+    buildings = list(pack.buildings) if pack is not None else []
+    homes = homes_from_pack(pack, corridor.area.buffer(200.0)) if pack is not None else None
+    candidates, counts = propose_stairs(
+        net, ground, corridor.area, buildings=buildings, homes=homes, max_gap_m=args.max_gap_m,
+        min_gap_m=args.min_gap_m, ratio=args.ratio, min_rise_m=args.min_rise_m, spacing_m=args.spacing_m)
+    meta = {"corridor": corridor.name, "buffer_m": args.corridor_buffer_m, "ground": ground_name,
+            "max_gap_m": args.max_gap_m, "min_gap_m": args.min_gap_m, "min_rise_m": args.min_rise_m,
+            "ratio": args.ratio, "spacing_m": args.spacing_m, "corridor_walkway": not args.no_corridor_walkway,
+            "corridor_joins": not args.no_corridor_joins, "network": Path(args.network).name,
+            "attribution": "© OpenStreetMap contributors, ODbL; " + ground.source
+                           + ("; Beirut 001 3D model, Salim al-Kadi (2020)" if pack is not None else ""),
+            "counts": counts}
+    destination = Path(args.output)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(json.dumps(candidates_geojson(candidates, args.crs, meta), indent=1), encoding="utf-8")
+    if args.page:
+        write_page(args.page, net=net, ground=ground, candidates=candidates, counts=counts, lines_xy=lines_xy,
+                   ends_area=corridor.area, buildings=buildings, meta=meta)
+    print(json.dumps(counts, indent=1))
+
+
 def command_street_co2(args: argparse.Namespace) -> None:
     from .emissions import CHARGING_G_PER_KWH, LEBANON_FLEET, ClosureSettings, ev_share_curve, street_co2_change, street_roads
     from .traffic import TrafficModel
@@ -1690,6 +1731,25 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--measure-min", type=float, default=30.0)
     run.add_argument("--output", required=True)
     run.set_defaults(func=command_run_plan)
+
+    stairs = subparsers.add_parser("stair-check", help="StairWhere: close-but-far street/pedestrian pairs on a corridor and whether a ramp, stair or lift fits between them")
+    stairs.add_argument("--corridor", required=True, help="GeoJSON line, e.g. datasets/corridor/masar-akhdar.geojson")
+    stairs.add_argument("--network", required=True, help="Overpass JSON of highway=* ways with node ids and geometry (e.g. mobility.json)")
+    stairs.add_argument("--terrain", required=True, help="ground .npz from fetch-terrain (GLO-30)")
+    stairs.add_argument("--beirut001", help="Beirut 001 pack: its ground where it covers, its outlines block links, residents nearby")
+    stairs.add_argument("--crs", default="EPSG:32636")
+    stairs.add_argument("--corridor-buffer-m", type=float, default=250.0, help="link ends lie inside this buffer")
+    stairs.add_argument("--network-margin-m", type=float, default=800.0, help="walks are routed this far beyond the buffer")
+    stairs.add_argument("--max-gap-m", type=float, default=80.0)
+    stairs.add_argument("--min-gap-m", type=float, default=5.0)
+    stairs.add_argument("--min-rise-m", type=float, default=1.0)
+    stairs.add_argument("--ratio", type=float, default=3.0, help="walk along the network at least this many times the straight gap")
+    stairs.add_argument("--spacing-m", type=float, default=40.0, help="one candidate per this distance, longest walk saved first")
+    stairs.add_argument("--no-corridor-walkway", action="store_true", help="leave out the rail bed as a planned pedestrian way")
+    stairs.add_argument("--no-corridor-joins", action="store_true", help="the rail-bed walkway meets no street where it crosses one")
+    stairs.add_argument("--output", required=True, help="candidates GeoJSON")
+    stairs.add_argument("--page", help="also write a self-contained HTML page (keep it local: it carries Beirut 001 ground)")
+    stairs.set_defaults(func=command_stair_check)
 
     co2 = subparsers.add_parser("street-co2", help="tailpipe CO2 a street closed to cars, or open to EVs only, removes, net of detours")
     co2.add_argument("--traffic", required=True, help="traffic model from build-traffic")
