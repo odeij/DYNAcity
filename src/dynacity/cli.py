@@ -1152,7 +1152,7 @@ def command_stair_check(args: argparse.Namespace) -> None:
     from .beirut001_pack import Beirut001Pack
     from .corridor import Corridor
     from .stairs import build_network, candidates_geojson, propose_stairs, write_page
-    from .terrain import GroundModel, merge_ground
+    from .terrain import GroundModel, merge_ground, overlay_fine_ground
     from .viewer import _utm_zone, lonlat_to_utm
 
     corridor = Corridor.load(args.corridor, args.crs, args.corridor_buffer_m)
@@ -1164,6 +1164,15 @@ def command_stair_check(args: argparse.Namespace) -> None:
     if pack is not None and pack.ground is not None:
         ground = merge_ground(pack.ground, ground, extrapolate_m=400.0)
         ground_name = "Beirut 001 where it covers, GLO-30 elsewhere"
+    fine_meta = None
+    if args.fine_ground:
+        fine = GroundModel.load(args.fine_ground)
+        bx0, by0, bx1, by1 = corridor.area.buffer(150.0).bounds
+        ground, datum_gap = overlay_fine_ground(fine, ground, (bx0, by0, bx1, by1))
+        ground_name = f"{Path(args.fine_ground).name} ({fine.cell_m:g} m) where it covers; elsewhere " + ground_name
+        fine_meta = {"file": Path(args.fine_ground).name, "cell_m": fine.cell_m,
+                     "coarse_minus_fine_median_m": round(datum_gap, 2)}
+        print(f"fine ground {fine.cell_m:g} m: coarse minus fine, median {datum_gap:+.2f} m where both cover (not applied)")
     net = build_network(_json(args.network), corridor.area.buffer(args.network_margin_m), args.crs,
                         corridor_lines_xy=None if args.no_corridor_walkway else lines_xy,
                         corridor_joins=not args.no_corridor_joins)
@@ -1178,7 +1187,7 @@ def command_stair_check(args: argparse.Namespace) -> None:
             "corridor_joins": not args.no_corridor_joins, "network": Path(args.network).name,
             "attribution": "© OpenStreetMap contributors, ODbL; " + ground.source
                            + ("; Beirut 001 3D model, Salim al-Kadi (2020)" if pack is not None else ""),
-            "counts": counts}
+            "fine_ground": fine_meta, "counts": counts}
     destination = Path(args.output)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(candidates_geojson(candidates, args.crs, meta), indent=1), encoding="utf-8")
@@ -1186,6 +1195,25 @@ def command_stair_check(args: argparse.Namespace) -> None:
         write_page(args.page, net=net, ground=ground, candidates=candidates, counts=counts, lines_xy=lines_xy,
                    ends_area=corridor.area, buildings=buildings, meta=meta)
     print(json.dumps(counts, indent=1))
+
+
+def command_fine_ground(args: argparse.Namespace) -> None:
+    from .corridor import Corridor
+    from .terrain import ground_from_raster
+
+    corridor = Corridor.load(args.corridor, args.crs, args.corridor_buffer_m)
+    bounds = corridor.area.buffer(args.margin_m).bounds
+    source = args.source or (f"Bare-earth ground from {Path(args.raster).name}, averaged to {args.cell_m:g} m"
+                             + (f", heights shifted {args.z_offset_m:+g} m" if args.z_offset_m else "") + ".")
+    ground = ground_from_raster(args.raster, bounds, cell_m=args.cell_m, z_offset_m=args.z_offset_m, source=source)
+    if ground.crs != args.crs:
+        raise SystemExit(f"{args.raster} is in {ground.crs}, not {args.crs}")
+    destination = Path(args.output)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    ground.save(destination)
+    rows, cols = ground.ground.shape
+    known = float(np.isfinite(ground.ground).mean())
+    print(f"fine ground -> {args.output} ({cols}x{rows} cells of {ground.cell_m:g} m, {known:.0%} with a height)")
 
 
 def command_street_co2(args: argparse.Namespace) -> None:
@@ -1737,6 +1765,7 @@ def build_parser() -> argparse.ArgumentParser:
     stairs.add_argument("--network", required=True, help="Overpass JSON of highway=* ways with node ids and geometry (e.g. mobility.json)")
     stairs.add_argument("--terrain", required=True, help="ground .npz from fetch-terrain (GLO-30)")
     stairs.add_argument("--beirut001", help="Beirut 001 pack: its ground where it covers, its outlines block links, residents nearby")
+    stairs.add_argument("--fine-ground", help="ground .npz from fine-ground (e.g. the drone survey's bare earth at 1 m): used where it covers, over the rest")
     stairs.add_argument("--crs", default="EPSG:32636")
     stairs.add_argument("--corridor-buffer-m", type=float, default=250.0, help="link ends lie inside this buffer")
     stairs.add_argument("--network-margin-m", type=float, default=800.0, help="walks are routed this far beyond the buffer")
@@ -1750,6 +1779,18 @@ def build_parser() -> argparse.ArgumentParser:
     stairs.add_argument("--output", required=True, help="candidates GeoJSON")
     stairs.add_argument("--page", help="also write a self-contained HTML page (keep it local: it carries Beirut 001 ground)")
     stairs.set_defaults(func=command_stair_check)
+
+    fineg = subparsers.add_parser("fine-ground", help="a bare-earth GeoTIFF averaged onto a fine grid around a corridor, for stair-check --fine-ground")
+    fineg.add_argument("--raster", required=True, help="bare-earth GeoTIFF, e.g. the drone survey's beirut_25cm_ground.tif (sea-level heights)")
+    fineg.add_argument("--corridor", required=True, help="GeoJSON line; the grid covers its buffer plus --margin-m")
+    fineg.add_argument("--crs", default="EPSG:32636")
+    fineg.add_argument("--corridor-buffer-m", type=float, default=250.0)
+    fineg.add_argument("--margin-m", type=float, default=150.0)
+    fineg.add_argument("--cell-m", type=float, default=1.0)
+    fineg.add_argument("--z-offset-m", type=float, default=0.0, help="added to every height (e.g. -21.88 for the survey's ellipsoidal DTM)")
+    fineg.add_argument("--source", help="attribution text stored with the grid")
+    fineg.add_argument("--output", required=True)
+    fineg.set_defaults(func=command_fine_ground)
 
     co2 = subparsers.add_parser("street-co2", help="tailpipe CO2 a street closed to cars, or open to EVs only, removes, net of detours")
     co2.add_argument("--traffic", required=True, help="traffic model from build-traffic")

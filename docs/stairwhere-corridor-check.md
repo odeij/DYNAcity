@@ -54,7 +54,7 @@ named licence. Add `#stair/12` to the page URL to open a candidate directly.
    | `too_steep` | not even then: a lift, or a longer route |
    | `blocked` | the straight line crosses a Beirut 001 outline (shrunk by 0.5 m) |
 
-5. **Reported with each candidate.** End heights and where they come from (`beirut001`, `glo30`, `blended`).
+5. **Reported with each candidate.** End heights and where they come from (`fine`, `beirut001`, `glo30`, `blended`).
    How far the ground strays from the straight slope between the ends. The ground slope at each end
    (`heights_uncertain` above 20%). Residents within 200 m (Beirut 001 floor-area proxy, zero outside its
    coverage). The walk today, and the distance saved.
@@ -85,18 +85,66 @@ across-line band and flags those candidates. No rail-bed level is invented to fi
 What does hold now: the candidates near the flat ends (low rises, where ramps fit), and the list of places where
 a street and a pedestrian way are close but far apart on foot. The list does not depend on heights.
 
-## Next: a ground fine enough for the bench
+## Second run: drone ground at 1 m (16 December 2026)
 
-Any of these would resolve it. The command takes each as `--beirut001` or `--terrain` unchanged:
+The ground team's bare earth from the Beirut DGA drone survey (2021) is on the rig5090 offload drive:
+`ground/terrain/beirut_25cm_ground.tif`. It is built from the classified ground points, at 25 cm, and already
+in EGM2008 sea-level heights (survey heights minus 21.88 m, matched to GLO-30). Tested on withheld points, it is
+within a few centimetres where it measured the ground. Under buildings it is interpolated (see that folder's
+README). Do not use the vendor `DTM_5cm`: it is in ellipsoidal heights (about 22 m higher), and the ground README
+measured it up to ~10 m off on steep hillside streets, which is this stretch.
 
-- Rebuild the Beirut 001 pack with a finer ground grid from the source model:
-  `dynacity pack-beirut001 --model beirut001.3dm --bbed ... --cell-m 2 --output beirut001-pack-2m.npz`,
-  if the model's ground mesh draws the cutting.
-- A ground grid from the AUB point clouds where they cover the corridor (photogrammetric, centimetre-level).
-- Spot heights of the rail bed from a site visit at a few stations, to check either of the above.
+```bash
+dynacity fine-ground --raster .../ground/terrain/beirut_25cm_ground.tif \
+  --corridor datasets/corridor/masar-akhdar.geojson \
+  --output $DYNACITY_DATA_ROOT/terrain/masar-ground-drone-1m.npz
+dynacity stair-check ... --fine-ground $DYNACITY_DATA_ROOT/terrain/masar-ground-drone-1m.npz
+```
 
-Then rerun `stair-check`. After that comes step 3 of the method: walking time with climbing, and access gains
-for everyone and on a step-free network.
+`fine-ground` averages the raster onto a 1 m grid over the corridor buffer plus 150 m. It reads the file at full
+resolution (an exact warp; spot checks against the 25 cm pixels agree to 0.003 m at p95). `--fine-ground` uses it
+wherever it has a height. The 10 m merge fills the rest. The two meet at the seam, and the difference fades out
+over 60 m. Beyond that the 10 m ground is left unchanged: both are on sea-level heights. The median 10 m minus
+drone difference is −1.0 m, reported and not applied. Candidates on 10 m ground came out the same as in the first
+run (rise changed by at most 0.1 m).
+
+**Coverage.** The survey stops at about N 3,752,730. Along the 2,961 m rail-bed line, the drone ground covers
+0–1,380 m (the north end and the first half of the hillside stretch). From 1,380 m to the south end it is still
+the 10 m ground.
+
+**The rail bed on the drone ground.** Between 800 and 1,380 m the line now sits at 16–24 m, a graded bed. The 10 m
+ground had 17–41 m there. Every 100 m along the line from 0 m: 18.0, 17.7, 24.6, 19.1, 17.8, 15.9, 16.3, 17.5,
+18.0, 21.5, 20.3, 18.3, 17.7, 17.6 m. The 24.6 m at 200 m and a rise near 1,350 m are probably a deck or a
+structure kept as ground. Check them on the orthophoto. From 1,400 m the 10 m ground takes over again
+(24–59 m), so that part is unresolved as before.
+
+| | 10 m run | with drone ground |
+| --- | --- | --- |
+| Close-but-far pairs | 2,036 | 2,223 |
+| Candidates | 99 | 103 (55 with both ends on drone ground) |
+| Ramp / stair / stair with turns / too steep | 17 / 22 / 2 / 0 | 16 / 26 / 3 / 0 |
+| Blocked by a building | 58 | 58 |
+| Flagged steeper than 20% at an end | 69 | 71 (34 on drone ground) |
+
+On drone ground: 4 ramps, 14 stairs, 1 stair with turns, 37 blocked. 39 of these pairs were also in the 10 m
+run. Their rise changed by 3.0 m at the median and up to 19 m, and two changed class. Rail-bed ends on the
+slope had been too high by tens of metres; some street ends move the other way.
+
+**`heights_uncertain` on drone ground means something else.** The flag is still ground steeper than 20% over
+5 m around an end. On 10 m cells that meant a bench blended into the slope. On 1 m ground it means the end is
+next to a wall, terrace edge or stair, so a few metres of OSM position error changes its height. Before using
+those candidates, snap the ends to the street and the bed on the orthophoto.
+
+## Next
+
+- South of N 3,752,730 (rail bed 1,380–2,961 m): the drone survey has no ground there. The other options from
+  before still apply: a 2 m Beirut 001 pack, if its ground mesh draws the cutting
+  (`dynacity pack-beirut001 --model beirut001.3dm --bbed ... --cell-m 2`), or rail-bed spot heights from a
+  site visit.
+- An earlier, unverified staircase search over the same tiles (`ground/stairs/README.md` on the drive: 23 groups,
+  e.g. the Rue Youssef Sursock stepped street and the Rue 56 stairway) lists stairs that already exist. Check it
+  against these candidates, so a proposal is not a stair that is already there.
+- Then step 3 of the method: walking time with climbing, and access gains for everyone and on a step-free network.
 
 ## Limits
 

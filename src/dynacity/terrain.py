@@ -44,7 +44,7 @@ SEA_LEVEL_M = 0.0
 GROUND_WINDOW_M = 150.0
 GROUND_PERCENTILE = 10.0
 # `GroundModel.provenance` codes.
-SRC_NONE, SRC_PACK, SRC_BLENDED, SRC_GLO30, SRC_EXTRAPOLATED = 0, 1, 2, 3, 4
+SRC_NONE, SRC_PACK, SRC_BLENDED, SRC_GLO30, SRC_EXTRAPOLATED, SRC_FINE = 0, 1, 2, 3, 4, 5
 
 
 @dataclass(frozen=True)
@@ -131,7 +131,7 @@ class GroundModel:
 
 def merge_ground(
     primary: GroundModel, fallback: GroundModel, *, blend_m: float = 60.0, offset_window_m: float = 150.0,
-    extrapolate_m: float = 0.0,
+    extrapolate_m: float = 0.0, regional_offset: bool = True,
 ) -> GroundModel:
     """`primary` where it is known, `fallback` (shifted onto it) everywhere else.
 
@@ -141,7 +141,9 @@ def merge_ground(
     into a regional offset, the smoothed difference over primary cells within `offset_window_m` of the
     seam. Cells where the fallback is NaN (sea, or no coverage) stay NaN, except that with
     `extrapolate_m` > 0 the grid grows by that margin and cells beyond *both* extents take the nearest
-    known value. `provenance` records which source each cell came from.
+    known value. `provenance` records which source each cell came from. With `regional_offset=False` the
+    seam difference fades to zero over `blend_m` instead (the fallback is left as it is beyond the band:
+    for two models on the same vertical datum).
     """
 
     from scipy import ndimage
@@ -183,7 +185,9 @@ def merge_ground(
         den = ndimage.gaussian_filter(band.astype(float), sigma)
         smooth = np.where(den > 1e-3, num / np.maximum(den, 1e-3), np.nan)
         ok = np.isfinite(smooth)
-        if ok.any():
+        if not regional_offset:
+            regional = np.zeros(base.shape)
+        elif ok.any():
             regional = smooth[tuple(ndimage.distance_transform_edt(~ok, return_indices=True)[1])]
         else:
             regional = np.full(base.shape, float(np.median((base - est)[band])) if band.any() else 0.0)
@@ -216,6 +220,85 @@ def merge_ground(
     source = (primary.source + " Gaps filled from: " + fallback.source
               + " Approximate filtered surface model offset onto the primary ground; not surveyed.")
     return GroundModel(primary.crs, float(x0), float(y0), cell, merged, source, prov)
+
+
+def crop_ground(ground: GroundModel, x_min: float, y_min: float, x_max: float, y_max: float) -> GroundModel:
+    """The cells of `ground` that overlap the box (provenance kept)."""
+
+    rows, cols = ground.ground.shape
+    c_lo = max(0, math.floor((x_min - ground.x0) / ground.cell_m))
+    c_hi = min(cols, math.ceil((x_max - ground.x0) / ground.cell_m))
+    r_lo = max(0, math.floor((ground.y0 - y_max) / ground.cell_m))
+    r_hi = min(rows, math.ceil((ground.y0 - y_min) / ground.cell_m))
+    if c_lo >= c_hi or r_lo >= r_hi:
+        raise ValueError("the box does not overlap the ground model")
+    prov = ground.provenance[r_lo:r_hi, c_lo:c_hi] if ground.provenance is not None else None
+    return GroundModel(ground.crs, ground.x0 + c_lo * ground.cell_m, ground.y0 - r_lo * ground.cell_m, ground.cell_m,
+                       ground.ground[r_lo:r_hi, c_lo:c_hi], ground.source, prov)
+
+
+def ground_from_raster(path: str | Path, bounds: Sequence[float], *, cell_m: float = 1.0,
+                       z_offset_m: float = 0.0, source: str = "") -> GroundModel:
+    """A bare-earth GeoTIFF (already ground, e.g. a drone survey's ground grid) averaged onto a north-up grid of
+    `cell_m` over `bounds` = (x_min, y_min, x_max, y_max), clipped to the raster. The grid's CRS is the raster's.
+
+    Every output cell is the mean of the source pixels inside it, read at full resolution (the file's overviews are
+    ignored: an exact warp, not a pyramid level). Source nodata and NaN stay NaN. `z_offset_m` is added to every
+    height, e.g. to move ellipsoidal survey heights to the geoid."""
+
+    import rasterio
+    from rasterio.enums import Resampling
+    from rasterio.transform import from_origin
+    from rasterio.warp import reproject
+
+    with rasterio.open(path, OVERVIEW_LEVEL="NONE") as src:
+        left, bottom, right, top = src.bounds
+        x0 = math.floor(max(bounds[0], left) / cell_m) * cell_m
+        y0 = math.ceil(min(bounds[3], top) / cell_m) * cell_m
+        x1 = math.ceil(min(bounds[2], right) / cell_m) * cell_m
+        y1 = math.floor(max(bounds[1], bottom) / cell_m) * cell_m
+        cols, rows = int(round((x1 - x0) / cell_m)), int(round((y0 - y1) / cell_m))
+        if cols <= 0 or rows <= 0:
+            raise ValueError(f"{path} does not overlap {tuple(bounds)}")
+        out = np.full((rows, cols), np.nan, dtype=np.float32)
+        reproject(rasterio.band(src, 1), out, dst_transform=from_origin(x0, y0, cell_m, cell_m), dst_crs=src.crs,
+                  src_nodata=src.nodata if src.nodata is not None else np.nan, dst_nodata=np.nan,
+                  resampling=Resampling.average, warp_mem_limit=2048)
+        crs = src.crs.to_string()
+    return GroundModel(crs, float(x0), float(y0), float(cell_m), out.astype(np.float64) + z_offset_m,
+                       source or f"Ground grid from {Path(path).name}, averaged to {cell_m:g} m.")
+
+
+def overlay_fine_ground(fine: GroundModel, coarse: GroundModel, bounds: Sequence[float], *,
+                        blend_m: float = 60.0) -> tuple[GroundModel, float]:
+    """`fine` where it has a value, `coarse` elsewhere, on `fine`'s lattice over `bounds`.
+
+    `coarse` (e.g. the Beirut 001 / GLO-30 merge) is cut to `bounds` first, so a 1 m lattice stays small. Where it
+    fills in, it meets `fine` at the seam and the difference fades out over `blend_m`; beyond that it is unchanged
+    (both are taken to be on the same vertical datum: check the returned gap). Cells keep their origin in
+    `provenance`: `SRC_FINE`, `SRC_BLENDED` near the seam, and the coarse model's own codes beyond it. Also returns
+    the median coarse-minus-fine height over the cells both cover, as a check that the two share a vertical datum
+    (it is reported, never applied)."""
+
+    coarse = crop_ground(coarse, *bounds)
+    fine = crop_ground(fine, *bounds)
+    rows, cols = fine.ground.shape
+    step = max(1, int(round(coarse.cell_m / fine.cell_m)))
+    rr, cc = np.mgrid[step // 2:rows:step, step // 2:cols:step]
+    fz = fine.ground[rr, cc].ravel()
+    cz = coarse.sample(fine.x0 + (cc.ravel() + 0.5) * fine.cell_m, fine.y0 - (rr.ravel() + 0.5) * fine.cell_m)
+    both = np.isfinite(fz) & np.isfinite(cz)
+    datum_gap = float(np.median(cz[both] - fz[both])) if both.any() else float("nan")
+
+    merged = merge_ground(fine, coarse, blend_m=blend_m, regional_offset=False)
+    m_rows, m_cols = merged.ground.shape
+    yy, xx = np.meshgrid(merged.y0 - (np.arange(m_rows) + 0.5) * merged.cell_m,
+                         merged.x0 + (np.arange(m_cols) + 0.5) * merged.cell_m, indexing="ij")
+    under = coarse.source_at(xx.ravel(), yy.ravel()).reshape(m_rows, m_cols)
+    prov = np.where(merged.provenance == SRC_PACK, SRC_FINE,
+                    np.where(merged.provenance == SRC_GLO30, under, merged.provenance)).astype(np.uint8)
+    source = fine.source + " Elsewhere: " + coarse.source
+    return GroundModel(merged.crs, merged.x0, merged.y0, merged.cell_m, merged.ground, source, prov), datum_gap
 
 
 def attach_ground_elevation(snapshot: UrbanStateSnapshot, ground: GroundModel) -> UrbanStateSnapshot:

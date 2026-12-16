@@ -114,3 +114,57 @@ def test_corridor_walkway_joins_where_it_crosses(tmp_path):
     unjoined = build_network(terraced(), AREA, CRS, corridor_lines_xy=corridor, corridor_joins=False)
     alone, _ = propose_stairs(unjoined, slope_ground(0.1), AREA, min_rise_m=0.5, spacing_m=5)
     assert any(c["today"] == "no_route" for c in alone if c["pedestrian_on"] == "corridor")
+
+
+def test_overlay_fine_ground_keeps_fine_cells_and_reports_datum_gap():
+    from dynacity.terrain import SRC_BLENDED, SRC_FINE, SRC_GLO30, overlay_fine_ground
+
+    coarse = slope_ground(0.05)  # 5 m cells, x X0-100..X0+700, y Y0-100..Y0+200
+    coarse = GroundModel(coarse.crs, coarse.x0, coarse.y0, coarse.cell_m, coarse.ground,
+                         provenance=np.full(coarse.ground.shape, SRC_GLO30, np.uint8))
+    # 1 m fine ground over x X0..X0+200, y Y0..Y0+100: the same slope but 2 m lower, a 3 m bench at y 40-50
+    rows, cols = 100, 200
+    y = Y0 + 100 - (np.arange(rows) + 0.5)
+    fine = np.repeat((8 + 0.05 * (y - Y0))[:, None], cols, axis=1)
+    fine[(y > Y0 + 40) & (y < Y0 + 50)] -= 3.0
+    fine[:5, :5] = np.nan  # a hole the coarse model fills
+    fine_model = GroundModel(CRS, X0, Y0 + 100, 1.0, fine)
+    merged, gap = overlay_fine_ground(fine_model, coarse, (X0 - 50, Y0 - 50, X0 + 400, Y0 + 150))
+
+    assert merged.cell_m == 1.0
+    assert gap == pytest.approx(2.0, abs=0.5)  # the median ignores the narrow bench
+    # fine cells untouched: the bench survives at full depth
+    assert merged.sample([X0 + 100], [Y0 + 45])[0] == pytest.approx(8 + 0.05 * 45 - 3.0, abs=0.01)
+    assert merged.source_at([X0 + 100], [Y0 + 45])[0] == SRC_FINE
+    # beyond the blend band: the coarse ground unchanged, its provenance kept
+    assert merged.source_at([X0 + 350], [Y0 + 45])[0] == SRC_GLO30
+    assert merged.sample([X0 + 350], [Y0 + 45])[0] == pytest.approx(10 + 0.05 * 45, abs=0.05)
+    # at the seam the coarse ground meets the fine one
+    assert merged.sample([X0 + 201], [Y0 + 20])[0] == pytest.approx(8 + 0.05 * 20, abs=0.3)
+    # the hole is filled near the seam
+    assert merged.source_at([X0 + 2], [Y0 + 98])[0] == SRC_BLENDED
+    assert np.isfinite(merged.sample([X0 + 2], [Y0 + 98])[0])
+
+
+def test_ground_from_raster_averages_at_full_resolution(tmp_path):
+    rasterio = pytest.importorskip("rasterio")
+    from rasterio.transform import from_origin
+
+    from dynacity.terrain import ground_from_raster
+
+    # 0.25 m pixels over 40 m x 20 m: height = x offset (m), NaN in one corner
+    cols, rows = 160, 80
+    xs = (np.arange(cols) + 0.5) * 0.25
+    z = np.repeat(xs[None, :], rows, axis=0).astype(np.float32)
+    z[:8, :8] = np.nan
+    path = tmp_path / "ground.tif"
+    with rasterio.open(path, "w", driver="GTiff", width=cols, height=rows, count=1, dtype="float32", crs=CRS,
+                       transform=from_origin(X0, Y0 + 20, 0.25, 0.25), nodata=np.nan) as dst:
+        dst.write(z, 1)
+    g = ground_from_raster(path, (X0 - 10, Y0 - 10, X0 + 30, Y0 + 30), cell_m=1.0, z_offset_m=-1.0)
+
+    assert (g.x0, g.y0, g.cell_m) == (X0, Y0 + 20, 1.0)
+    assert g.ground.shape == (20, 30)  # clipped to the box's east edge at X0+30
+    assert g.ground[10, 5] == pytest.approx(5.5 - 1.0, abs=1e-4)  # mean of the cell's 16 pixels
+    assert np.isnan(g.ground[0, 0])  # all its pixels were NaN
+    assert np.isfinite(g.ground[0, 2])

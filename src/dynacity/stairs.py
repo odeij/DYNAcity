@@ -13,7 +13,8 @@ over or under it, is not known from the data; `corridor_joins=False` leaves it u
 
 These are map-based proposals. Ground heights come from 10 m cells (GLO-30 filtered from a surface model,
 the Beirut 001 ground on an inferred alignment), so a retaining wall or an embankment narrower than a cell
-is smoothed and a height difference can be off by metres. Every candidate needs a field check of levels,
+is smoothed and a height difference can be off by metres. A finer ground (`fine-ground`, e.g. the drone
+survey's 25 cm bare earth at 1 m) replaces them where it covers. Every candidate needs a field check of levels,
 entrances and land before a stair is placed. Time savings are a later step.
 """
 
@@ -33,7 +34,7 @@ from shapely.geometry import LineString
 from shapely.ops import linemerge, unary_union
 
 from .access import Homes, WalkGraph, _csr, walk_graph
-from .terrain import SRC_BLENDED, SRC_GLO30, SRC_PACK, GroundModel
+from .terrain import SRC_BLENDED, SRC_FINE, SRC_GLO30, SRC_PACK, GroundModel
 from .viewer import _utm_zone, lonlat_to_utm, utm_to_lonlat
 
 SCHEMA = "dynacity-stair-check/1"
@@ -291,7 +292,7 @@ def propose_stairs(net: StairNetwork, ground: GroundModel, ends_area, *, buildin
     outlines = [b for b in outlines if not b.is_empty]
     btree = shapely.STRtree(outlines) if outlines else None
     home_tree = cKDTree(homes.xy) if homes is not None and len(homes.xy) else None
-    src_names = {SRC_PACK: "beirut001", SRC_BLENDED: "blended", SRC_GLO30: "glo30"}
+    src_names = {SRC_PACK: "beirut001", SRC_BLENDED: "blended", SRC_GLO30: "glo30", SRC_FINE: "fine"}
     out = []
     for rank, j in enumerate(chosen):
         a, b = (int(v) for v in pairs[j])
