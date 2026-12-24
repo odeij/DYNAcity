@@ -20,7 +20,19 @@ import sys
 if '--reference' in sys.argv:
     block('async function fetchTrafficFrames()', '// Degrees of body pitch',Path(__file__).with_name('reference.js').read_text())
 else:
-    block('async function fetchTrafficFrames()', '// Degrees of body pitch',"\n".join(Path(__file__).with_name(name).read_text() for name in ("decode.js","replay.js","adaptive.js")))
+    block('async function fetchTrafficFrames()', '// Degrees of body pitch',"\n".join(Path(__file__).with_name(name).read_text() for name in ("decode.js","replay.js","adaptive.js","software.js")))
+    replace('  refreshCameraGeometry(now);', '''  refreshCameraGeometry(now);
+  if(useSoftwareFleet()){
+    drawSoftwareFleet(now);
+    const key=sceneCameraKey();
+    if(softwareBase!==baseLayers || softwareCamera!==key){
+      softwareBase=baseLayers; softwareCamera=key;
+      deckgl.setProps({layers:plan2dFlatten([...baseLayers,...streetDetailLayers(),...intersectionDetailLayers(),...planningLayers(),...facilityLayers(),...clusterLayers()])});
+    }
+    return;
+  }
+  if(softwareLayer)softwareLayer.hidden=true;
+  softwareBase=null;''')
     replace('function closeTrafficSession() {', 'function closeTrafficSession() { cancelReplay();')
     replace('const wallDt = carTime === null ?', 'const wallDt = mobilityLab.paused || carTime === null ?')
     block('  // Build identity lookups only','  trafficMetrics = a.metrics;', '')

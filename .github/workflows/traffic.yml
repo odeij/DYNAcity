@@ -50,7 +50,7 @@ jobs:
           mv fleet-*.bin full/
       - name: Start Android
         if: matrix.device == 'android'
-        run: bash scripts/traffic_replay/android.sh
+        run: timeout 480 bash -x scripts/traffic_replay/android.sh
       - name: Measure frames
         run: |
           set -eu
@@ -78,7 +78,7 @@ jobs:
       - if: failure()
         run: |
           tail -20 /tmp/{web,chrome,emulator}.log || true
-          if [ "$DEVICE" = android ]; then adb logcat -d | grep -Ei 'chromium|WebView|FATAL EXCEPTION' | tail -28; fi
+          if [ "$DEVICE" = android ]; then timeout 10 adb logcat -d | grep -Ei 'chromium|WebView|FATAL EXCEPTION' | tail -28; fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:

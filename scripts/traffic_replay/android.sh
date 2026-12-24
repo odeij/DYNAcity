@@ -3,11 +3,12 @@ set -euo pipefail
 SDK="$ANDROID_HOME"
 export PATH="$SDK/platform-tools:$SDK/emulator:$SDK/cmdline-tools/latest/bin:$PATH"
 sudo chmod 666 /dev/kvm
-image="system-images;android-35;google_apis;x86_64"
-sdkmanager "platforms;android-35" "build-tools;35.0.0" "$image" emulator
-echo no | avdmanager create avd -n phone -k "$image" -d pixel_6 --force
-emulator -avd phone -no-window -gpu swiftshader_indirect -no-audio -no-boot-anim -no-snapshot -memory 3072 > /tmp/emulator.log 2>&1 &
-adb wait-for-device
+image="system-images;android-34;google_apis;x86_64"
+timeout 200 sdkmanager "platforms;android-35" "build-tools;35.0.0" "$image" emulator
+echo no | timeout 60 avdmanager create avd -n phone -k "$image" -d pixel_6 --force
+adb start-server
+emulator -avd phone -no-window -gpu swiftshader -no-audio -no-boot-anim -no-snapshot -memory 3072 > /tmp/emulator.log 2>&1 &
+timeout 120 adb wait-for-device || { cat /tmp/emulator.log; exit 1; }
 for i in {1..150}; do
   if adb shell getprop sys.boot_completed | grep -q 1; then break; fi
   sleep 2
