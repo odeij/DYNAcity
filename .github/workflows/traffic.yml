@@ -77,8 +77,8 @@ jobs:
           done
       - if: failure()
         run: |
-          tail -20 /tmp/{web,chrome,emulator}.log || true
-          if [ "$DEVICE" = android ]; then timeout 10 adb logcat -d | grep -Ei 'chromium|WebView|FATAL EXCEPTION' | tail -28; fi
+          tail -n 20 /tmp/{web,chrome,emulator}.log || true
+          if [ "$DEVICE" = android ]; then timeout 10 "$ANDROID_HOME/platform-tools/adb" logcat -d | grep -Ei 'chromium|WebView|FATAL EXCEPTION' | tail -28; fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -5,7 +5,12 @@ export PATH="$SDK/platform-tools:$SDK/emulator:$SDK/cmdline-tools/latest/bin:$PA
 sudo chmod 666 /dev/kvm
 image="system-images;android-34;google_apis;x86_64"
 timeout 200 sdkmanager "platforms;android-35" "build-tools;35.0.0" "$image" emulator
-echo no | timeout 60 avdmanager create avd -n phone -k "$image" -d pixel_6 --force
+export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+mkdir -p "$ANDROID_AVD_HOME"
+echo no | timeout 60 avdmanager create avd -n phone -p "$ANDROID_AVD_HOME/phone.avd" -k "$image" -d pixel_6 --force
+test -f "$ANDROID_AVD_HOME/phone.avd/config.ini"
+printf 'avd.ini.encoding=UTF-8\npath=%s/phone.avd\ntarget=android-34\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/phone.ini"
+emulator -list-avds
 adb start-server
 emulator -avd phone -no-window -gpu swiftshader -no-audio -no-boot-anim -no-snapshot -memory 3072 > /tmp/emulator.log 2>&1 &
 timeout 120 adb wait-for-device || { cat /tmp/emulator.log; exit 1; }

@@ -27,7 +27,7 @@ else:
     const key=sceneCameraKey();
     if(softwareBase!==baseLayers || softwareCamera!==key){
       softwareBase=baseLayers; softwareCamera=key;
-      deckgl.setProps({layers:plan2dFlatten([...baseLayers,...streetDetailLayers(),...intersectionDetailLayers(),...planningLayers(),...facilityLayers(),...clusterLayers()])});
+      deckgl.setProps({layers:plan2dFlatten([...baseLayers,...streetDetailLayers(),...intersectionDetailLayers(),...planningLayers(),...facilityLayers(),...(typeof clusterLayers==='function'?clusterLayers():[])])});
     }
     return;
   }
@@ -71,3 +71,4 @@ block('SUMO generates destination-based trips','Traffic colours shows','SUMO mod
 Path('dynacity/dist').mkdir(parents=True,exist_ok=True)
 replace('Run `dynacity serve --snapshot … --bbed …` to describe scenarios here','Scenario editing is unavailable in replay mode')
 Path('dynacity/dist/index.html').write_text(s,encoding='utf8')
+
