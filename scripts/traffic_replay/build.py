@@ -20,7 +20,22 @@ import sys
 if '--reference' in sys.argv:
     block('async function fetchTrafficFrames()', '// Degrees of body pitch',Path(__file__).with_name('reference.js').read_text())
 else:
-    block('async function fetchTrafficFrames()', '// Degrees of body pitch',"\n".join(Path(__file__).with_name(name).read_text() for name in ("decode.js","replay.js","adaptive.js","software.js")))
+    block('async function fetchTrafficFrames()', '// Degrees of body pitch',"\n".join(Path(__file__).with_name(name).read_text() for name in ("decode.js","replay.js","adaptive.js","project.js","software.js")))
+    replace('const deckProps = () => ({', '''const compactDisplay=matchMedia('(max-width: 760px), (pointer: coarse)').matches;
+const deckProps = () => ({
+  useDevicePixels:compactDisplay || softwareMode ? 1 : true,''')
+    replace('canvasContextAttributes: { antialias: true }', 'pixelRatio:compactDisplay?1:devicePixelRatio, fadeDuration:compactDisplay?0:300, canvasContextAttributes: { antialias: !compactDisplay }')
+    replace('    deckgl = new deck.MapboxOverlay', '''    useSoftwareFleet();
+    if((compactDisplay || softwareMode) && shadowAuto){
+      ui.shadows=false;
+      $('t-shadows').setAttribute('aria-pressed','false');
+    }
+    deckgl = new deck.MapboxOverlay''')
+    replace('_shadow: true', '_shadow: ui.shadows')
+    replace('if (effect._calculateMatrices)', 'if (ui.shadows && effect._calculateMatrices)')
+    replace('key = `${night}:${isDark()}', 'key = `${ui.shadows}:${night}:${isDark()}')
+    replace('} else if (DATA.basemap?.context_tiles', '} else if (!(softwareMode && ui.traffic && map.getZoom()<15) && DATA.basemap?.context_tiles')
+    replace('  if (a !== jamFrame) updateJam(a);', '  if (ui.lightTraffic && a !== jamFrame) updateJam(a);')
     replace('  refreshCameraGeometry(now);', '''  refreshCameraGeometry(now);
   if(useSoftwareFleet()){
     drawSoftwareFleet(now);

@@ -43,7 +43,7 @@ async function fetchTrafficFrames(){
     }
     trafficFrames.push(...frames);
     replayPart++;
-    renderTraffic();render();
+    if(!part){renderTraffic();drawFx();}
   }catch(e){
     if(generation===trafficGeneration){trafficError=e.message;renderTraffic();}
   }finally{if(generation===trafficGeneration)trafficFetch=false;}

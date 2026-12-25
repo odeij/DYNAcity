@@ -20,6 +20,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 10
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /src/
@@ -41,10 +42,12 @@ jobs:
           dynacity export-viewer --bbed datasets/buildings/bbed-2024.geojson --snapshot datasets/buildings/snapshot-2024-located.json --forecast datasets/forecast/forecast-2024-2030.json --output original.html
           python "$D/hourly.py" 17
           python "$D/fleet.py" 17
-          python "$D/reference.py"
-          python "$D/build.py" --reference
+          node "$D/check.cjs" . 17
+          mkdir -p scripts/previous
+          git archive c178209 scripts/traffic_replay | tar -x -C scripts/previous --strip-components=2
+          python scripts/previous/build.py
           mv dynacity/dist reference
-          mv sumo-*.bin reference/
+          cp fleet-*.bin reference/
           python "$D/build.py"
           mv dynacity/dist full
           mv fleet-*.bin full/
