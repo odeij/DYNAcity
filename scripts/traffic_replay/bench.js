@@ -17,16 +17,18 @@
   const assert=(ok,msg)=>{if(!ok)throw Error(msg);};
   async function sample(zoom,action){
     const before=stats(),t=now(),times=[];
+    let submitMs=null,firstGap=null;
     let last=t,ack=null,applied=null,lastClock=before.time,lastChange=t,maxFreeze=0;
     if(action){
       const input=document.getElementById('q');
       input.value=action+' Hamra Street';
       document.getElementById('prompt').requestSubmit();
+      submitMs=now()-t;
       assert(ui.closedRoads.size===(action==='close'?13:0),'wrong segment count '+ui.closedRoads.size);
     }
     do{
       await frame();
-      const n=now();times.push(n-last);last=n;
+      const n=now();if(!times.length)firstGap=n-t;times.push(n-last);last=n;
       assert(cityWorker===worker&&cityRunning&&trafficClock>=lastClock,'reset or stopped');
       maxFreeze=Math.max(maxFreeze,n-lastChange);
       if(trafficClock>lastClock){lastClock=trafficClock;lastChange=n;}
@@ -39,7 +41,7 @@
     times.sort((a,b)=>a-b);
     const after=stats();
     result.rows.push({zoom,action:action||'running',before,after,fps:+(times.length*1000/(last-t)).toFixed(2),
-      frames:times.length,ms:last-t,p95:times[Math.floor(times.length*.95)],worst:times.at(-1),maxFreeze,ack,applied});
+      frames:times.length,ms:last-t,p95:times[Math.floor(times.length*.95)],worst:times.at(-1),maxFreeze,submitMs,firstGap,ack,applied});
     assert(after.time>before.time&&after.entered>before.entered&&after.visible>0,'no progress');
     if(action)assert(applied!==null&&after.held>0===(action==='close'),'closure state');
   }
