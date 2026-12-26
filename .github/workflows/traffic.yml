@@ -7,7 +7,7 @@ permissions:
 jobs:
   replay:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -23,38 +23,18 @@ jobs:
           fetch-depth: 10
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /src/
             /scripts/traffic_replay/
-            /datasets/traffic/beirut-traffic-20261024.json
-            /datasets/buildings/bbed-2024.geojson
-            /datasets/buildings/snapshot-2024-located.json
-            /datasets/forecast/forecast-2024-2030.json
-            /README.md
-            /LICENSE
-            /pyproject.toml
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Record full and reference replays
+      - name: Prepare identical 17:00 viewer and live engine fixtures
         run: |
-          pip install -q '.[sumo]'
-          D=scripts/traffic_replay
-          dynacity export-viewer --bbed datasets/buildings/bbed-2024.geojson --snapshot datasets/buildings/snapshot-2024-located.json --forecast datasets/forecast/forecast-2024-2030.json --output original.html
-          python "$D/hourly.py" 17
-          python "$D/fleet.py" 17
-          node "$D/check.cjs" . 17
-          mkdir -p scripts/previous
-          git archive c178209 scripts/traffic_replay | tar -x -C scripts/previous --strip-components=2
-          python scripts/previous/build.py
-          mv dynacity/dist reference
-          cp fleet-*.bin reference/
-          python "$D/build.py"
-          mv dynacity/dist full
-          mv fleet-*.bin full/
+          for variant in reference full; do
+            mkdir "$variant"
+            tar xzf scripts/traffic_replay/common.tar.gz -C "$variant"
+            tar xzf scripts/traffic_replay/$variant.tar.gz -C "$variant"
+          done
       - name: Start Android
         if: matrix.device == 'android'
         run: timeout 480 bash -x scripts/traffic_replay/android.sh
-      - name: Measure frames
+      - name: Measure startup, running traffic and Hamra closure and reopening
         run: |
           set -eu
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
@@ -66,17 +46,17 @@ jobs:
             server=$!
             sleep 1
             if [ "$DEVICE" = android ]; then
-              adb shell am force-stop org.dynacity.bench
+              adb shell pm clear org.dynacity.bench
               adb shell am start -n org.dynacity.bench/.Bench
             else
               google-chrome --headless --no-sandbox --enable-unsafe-swiftshader --use-angle=swiftshader --window-size=1440,900 --user-data-dir="/tmp/chrome-$variant" "http://127.0.0.1:8765/?traffic=1&hour=17&trafficStats=1" > /tmp/chrome.log 2>&1 &
               browser=$!
             fi
-            for i in {1..120}; do test ! -s "$result" || break; sleep 2; done
+            for i in {1..380}; do test ! -s "$result" || break; sleep 2; done
             kill "$server"
             if [ "$DEVICE" = desktop ]; then kill "$browser" || true; fi
             cat "$result"
-            jq -e '.rows|length==3' "$result"
+            jq -e '.passed and (.rows|length==5)' "$result"
           done
       - if: failure()
         run: |

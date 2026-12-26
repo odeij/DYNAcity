@@ -1,35 +1,67 @@
 (async()=>{
+  const base=performance.now(),result={ua:navigator.userAgent,width:innerWidth,height:innerHeight,dpr:devicePixelRatio,rows:[]};
+  const now=()=>Math.round(performance.now());
+  const report=()=>fetch('/results',{method:'POST',body:JSON.stringify(result)});
   const wait=ms=>new Promise(r=>setTimeout(r,ms));
-  const report=async data=>fetch('/results',{method:'POST',body:JSON.stringify(data)});
-  try{
-    const start=performance.now();
-    while(!trafficFrames.length || !map || !deckgl){
-      if(performance.now()-start>90000)throw Error('startup timeout '+trafficError);
-      await wait(100);
+  async function until(check,label,ms=120000){
+    const t=now();
+    while(!check()){
+      if(cityFailed||now()-t>ms)throw Error(label+' '+sumoStatus+' '+trafficError);
+      await wait(50);
     }
-    const startup=Math.round(performance.now());
+  }
+  const frame=()=>new Promise(requestAnimationFrame);
+  const stats=()=>({time:trafficClock,cars:trafficMetrics?.active,entered:trafficMetrics?.entered,held:trafficMetrics?.held,
+    revision:trafficMetrics?.revision,visible:+document.getElementById('scene').dataset.trafficVisibleCars});
+  let worker;
+  const assert=(ok,msg)=>{if(!ok)throw Error(msg);};
+  async function sample(zoom,action){
+    const before=stats(),t=now(),times=[];
+    let last=t,ack=null,applied=null,lastClock=before.time,lastChange=t,maxFreeze=0;
+    if(action){
+      const input=document.getElementById('q');
+      input.value=action+' Hamra Street';
+      document.getElementById('prompt').requestSubmit();
+      assert(ui.closedRoads.size===(action==='close'?13:0),'wrong segment count '+ui.closedRoads.size);
+    }
+    do{
+      await frame();
+      const n=now();times.push(n-last);last=n;
+      assert(cityWorker===worker&&cityRunning&&trafficClock>=lastClock,'reset or stopped');
+      maxFreeze=Math.max(maxFreeze,n-lastChange);
+      if(trafficClock>lastClock){lastClock=trafficClock;lastChange=n;}
+      if(action&&ack===null&&sumoStatus.startsWith('Edit applied')&&sumoStatus!==result.lastAck){
+        ack=n-t;result.lastAck=sumoStatus;
+      }
+      if(action&&applied===null&&trafficMetrics.revision>before.revision)applied=n-t;
+      if(n-t>105000)break;
+    }while(last-t<10000||times.length<8||trafficClock<=before.time||trafficMetrics.entered<=before.entered||(action&&applied===null));
+    times.sort((a,b)=>a-b);
+    const after=stats();
+    result.rows.push({zoom,action:action||'running',before,after,fps:+(times.length*1000/(last-t)).toFixed(2),
+      frames:times.length,ms:last-t,p95:times[Math.floor(times.length*.95)],worst:times.at(-1),maxFreeze,ack,applied});
+    assert(after.time>before.time&&after.entered>before.entered&&after.visible>0,'no progress');
+    if(action)assert(applied!==null&&after.held>0===(action==='close'),'closure state');
+  }
+  try{
+    await until(()=>trafficFrames.length&&map&&deckgl&&document.querySelector('[data-start-city]'),'viewer');
+    result.viewer=now();
     const gl=document.createElement('canvas').getContext('webgl2');
     const ext=gl?.getExtension('WEBGL_debug_renderer_info');
-    const renderer=ext?gl.getParameter(ext.UNMASKED_RENDERER_WEBGL):'unknown';
-    const rows=[];
+    result.renderer=ext?gl.getParameter(ext.UNMASKED_RENDERER_WEBGL):'unknown';
+    const start=now();
+    document.querySelector('[data-start-city]').click();
+    await until(()=>cityRunning&&trafficFrames.length,'start');
+    result.startup=now()-start;result.first=stats();worker=cityWorker;
+    await until(()=>trafficClock>1.1,'motion');
+    result.motion=now()-start;
     for(const zoom of [12,16,18]){
       map.jumpTo({center:[35.482,33.895],zoom,pitch:zoom>15?40:0,bearing:0});
       await wait(3000);
-      const times=[], t0=performance.now(), clock=trafficClock;
-      let last=t0;
-      while(last-t0<10000 || times.length<8){
-        await new Promise(requestAnimationFrame);
-        const now=performance.now();
-        times.push(now-last);last=now;
-        if(last-t0>30000)break;
-      }
-      const stats=document.getElementById('scene').dataset;
-      times.sort((a,b)=>a-b);
-      rows.push({zoom,mode:stats.trafficMode,active:trafficMetrics.active,visible:+stats.trafficVisibleCars,
-        fps:+(times.length*1000/(last-t0)).toFixed(2),p95ms:Math.round(times[Math.floor(.95*times.length)]),
-        from:clock,to:trafficClock,frames:times.length});
-      if(trafficError || clock===trafficClock || !Number(stats.trafficVisibleCars))throw Error(JSON.stringify(rows)+' '+trafficError);
+      await sample(zoom);
+      if(zoom===16){await sample(zoom,'close');await sample(zoom,'reopen');}
     }
-    await report({startup,renderer,width:innerWidth,height:innerHeight,dpr:devicePixelRatio,ua:navigator.userAgent,rows});
-  }catch(e){await report({error:String(e),stack:e.stack});}
+    result.passed=true;
+  }catch(e){result.error=String(e);result.stack=e.stack;}
+  await report();
 })();
