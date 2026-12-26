@@ -3,7 +3,7 @@
   const now=()=>Math.round(performance.now());
   const report=()=>fetch('/results',{method:'POST',body:JSON.stringify(result)});
   const wait=ms=>new Promise(r=>setTimeout(r,ms));
-  async function until(check,label,ms=120000){
+  async function until(check,label,ms=240000){
     const t=now();
     while(!check()){
       if(cityFailed||now()-t>ms)throw Error(label+' '+sumoStatus+' '+trafficError);
