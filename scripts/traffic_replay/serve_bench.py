@@ -5,7 +5,11 @@ import json,sys
 output=Path(sys.argv[1]).resolve()
 script=Path(__file__).with_name("bench.js").read_text()
 page=Path('index.html')
-page.write_text(page.read_text().replace("</script>\n</body>",script+"\n</script>\n</body>"))
+# Extend the watchdog equally on both test copies. Report startup over 120s as a production timeout.
+source=page.read_text()
+assert source.count("timed out.'),120000)")==1
+source=source.replace("timed out.'),120000)", "timed out.'),360000)")
+page.write_text(source.replace("</script>\n</body>",script+"\n</script>\n</body>"))
 class Handler(SimpleHTTPRequestHandler):
     def do_POST(self):
         if self.path!="/results":

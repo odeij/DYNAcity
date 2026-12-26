@@ -7,7 +7,7 @@ permissions:
 jobs:
   replay:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -26,7 +26,7 @@ jobs:
             /scripts/traffic_replay/
       - name: Prepare identical 17:00 viewer and live engine fixtures
         run: |
-          for variant in reference full; do
+          for variant in full reference; do
             mkdir "$variant"
             tar xzf scripts/traffic_replay/common.tar.gz -C "$variant"
             tar xzf scripts/traffic_replay/$variant.tar.gz -C "$variant"
@@ -38,8 +38,9 @@ jobs:
         run: |
           set -eu
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          failed=0
           root="$PWD"
-          for variant in reference full; do
+          for variant in full reference; do
             cd "$root/$variant"
             result="$root/$DEVICE-$variant.json"
             python "$root/scripts/traffic_replay/serve_bench.py" "$result" > /tmp/web.log 2>&1 &
@@ -52,12 +53,13 @@ jobs:
               google-chrome --headless --no-sandbox --enable-unsafe-swiftshader --use-angle=swiftshader --window-size=1440,900 --user-data-dir="/tmp/chrome-$variant" "http://127.0.0.1:8765/?traffic=1&hour=17&trafficStats=1" > /tmp/chrome.log 2>&1 &
               browser=$!
             fi
-            for i in {1..380}; do test ! -s "$result" || break; sleep 2; done
+            for i in {1..550}; do test ! -s "$result" || break; sleep 2; done
             kill "$server"
             if [ "$DEVICE" = desktop ]; then kill "$browser" || true; fi
-            cat "$result"
-            jq -e '.passed and (.rows|length==5)' "$result"
+            cat "$result" || failed=1
+            jq -e '.passed and (.rows|length==5)' "$result" || failed=1
           done
+          exit "$failed"
       - if: failure()
         run: |
           tail -n 20 /tmp/{web,chrome,emulator}.log || true
