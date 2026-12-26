@@ -45,7 +45,26 @@ function pedestrianRows(bounds) {
 }
 // Rocketbox people (scripts/prepare_people_models.py): per person a triangle soup with shared
 // colours and FRAMES poses of one in-place walk cycle, int16 millimetres, +x forward, +z up.
-const peopleModels=()=>(typeof IMPORTED_PEOPLE!=='undefined'&&IMPORTED_PEOPLE?.people?.length)?IMPORTED_PEOPLE:null;
+let loadedPeopleModels = null, loadingPeopleModels = null;
+const peopleModels=()=>{
+  const models=(typeof IMPORTED_PEOPLE!=='undefined'&&IMPORTED_PEOPLE?.people?.length)?IMPORTED_PEOPLE:loadedPeopleModels;
+  return models?.people?.length?models:null;
+};
+function ensurePeopleModels() {
+  if(peopleModels()||!DATA.api||!DATA.pedestrians||typeof fetch!=='function'||loadingPeopleModels)return;
+  loadingPeopleModels=fetch('/v1/viewer/assets/people-meshes.json')
+    // An error status must reach the catch below, which clears the promise so the next toggle retries.
+    .then(r=>{if(!r.ok)throw new Error(`HTTP ${r.status}`);return r.json();})
+    .then(data=>{
+      if(data?.people?.length) {
+        loadedPeopleModels=data;
+        peopleAtlas.cache=null;
+        peopleTextures.cache=null;
+        if(mobilityLab.people){render();if(typeof animate==='function')animate();}
+      }
+    })
+    .catch(err=>{loadingPeopleModels=null;console.warn('Could not load pedestrian meshes',err);});
+}
 const PEOPLE_COUNT=()=>peopleModels()?.people.length??1;
 const PEOPLE_FRAMES=()=>peopleModels()?.frames_per_cycle??1;
 // One walk cycle (two steps) covers walking speed x cycle time on the pavement.
@@ -163,7 +182,9 @@ function pedestrianLayers(now) {
         updateTriggers:{getPosition:lab.time,getOrientation:lab.time,getPose:lab.time}}));
     } else {
       const palette=[[232,190,113],[76,151,163],[197,100,87],[140,155,116]];
-      out.push(new deck.SimpleMeshLayer({id:'pedestrian-walkers',data:rows,mesh:mesh('pedestrian-person',pedestrianMesh),
+      // Its own id: deck.gl matches layers across renders by id alone, so sharing PeopleLayer's would hand
+      // this layer's state to it when the meshes arrive and skip PeopleLayer.initializeState().
+      out.push(new deck.SimpleMeshLayer({id:'pedestrian-walkers-fallback',data:rows,mesh:mesh('pedestrian-person',pedestrianMesh),
         getPosition:d=>d.position,getOrientation:d=>[0,d.yaw,0],getColor:d=>palette[d.paint],sizeScale:1,
         material:MATERIAL,pickable:false,updateTriggers:{getPosition:lab.time,getOrientation:lab.time}}));
     }
@@ -179,6 +200,7 @@ function pedestrianLayers(now) {
 // Rail button: walking people on the pavements, shown with or without the traffic panel.
 function setPeople(on) {
   mobilityLab.people=!!on&&!!DATA.pedestrians;mobilityLab.last=null;
+  if(mobilityLab.people)ensurePeopleModels();
   const b=$('t-people');if(b)b.setAttribute('aria-pressed',String(mobilityLab.people));
   if($('mobility-lab')?.dataset.ready)renderMobilityLab();
   render();if(typeof animate==='function')animate();

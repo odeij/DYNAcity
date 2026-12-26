@@ -17,6 +17,7 @@ Two conventions hold throughout:
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -58,8 +59,167 @@ _VACANT = CanonicalState.VACANT_OR_EVICTED.value
 _DEMOLISHED = CanonicalState.DEMOLISHED.value
 _EMPTY = CanonicalState.EMPTY_OR_PARKING.value
 
-# One-entry cache keyed on the object list's identity: a rollout calls
-# compute_kpis hundreds of times with the same list, and geometry is static.
+_STATE_ORDER = [state.value for state in CanonicalState]
+_IDX_STABLE = _STATE_ORDER.index(_STABLE)
+_IDX_ACTIVE = _STATE_ORDER.index(_ACTIVE)
+_IDX_STALLED = _STATE_ORDER.index(_STALLED)
+_IDX_VACANT = _STATE_ORDER.index(_VACANT)
+_IDX_DEMOLISHED = _STATE_ORDER.index(_DEMOLISHED)
+_IDX_EMPTY = _STATE_ORDER.index(_EMPTY)
+_BUILT_LUT = np.asarray(
+    [state not in (_EMPTY, _DEMOLISHED, CanonicalState.UNKNOWN.value) for state in _STATE_ORDER],
+    dtype=bool,
+)
+_BUILT_CONTIGUOUS = bool(np.all(_BUILT_LUT[:5]) and not np.any(_BUILT_LUT[5:]))
+
+
+@dataclass(frozen=True)
+class KpiGeometry:
+    """Static per-object geometry precomputed once for batched rollout KPIs."""
+
+    areas: np.ndarray
+    floors: np.ndarray
+    heights: np.ndarray
+    area_floors: np.ndarray
+    total_area: float
+    sorted_height_idx: np.ndarray
+    sorted_heights: np.ndarray
+
+
+def prepare_kpi_geometry(objects: Sequence[UrbanObjectState]) -> KpiGeometry:
+    areas = np.asarray([item.footprint_area_m2 for item in objects], dtype=np.float64)
+    floors = np.asarray(
+        [item.floors if item.floors is not None else 0.0 for item in objects],
+        dtype=np.float64,
+    )
+    heights = np.asarray(
+        [item.height_m if item.height_m is not None else np.nan for item in objects],
+        dtype=np.float64,
+    )
+    valid = np.flatnonzero(~np.isnan(heights))
+    if len(valid):
+        order = valid[np.argsort(heights[valid], kind="mergesort")]
+        sorted_heights = heights[order]
+    else:
+        order = valid
+        sorted_heights = np.empty(0, dtype=np.float64)
+    return KpiGeometry(
+        areas=areas,
+        floors=floors,
+        heights=heights,
+        area_floors=areas * floors,
+        total_area=float(areas.sum()),
+        sorted_height_idx=order,
+        sorted_heights=sorted_heights,
+    )
+
+
+def _quantiles_from_sorted_mask(
+    cs: np.ndarray,
+    counts: np.ndarray,
+    sorted_heights: np.ndarray,
+    q: float,
+) -> np.ndarray:
+    """Exact linear quantiles per draw from a pre-sorted height mask's row cumsums."""
+
+    out = np.zeros(len(counts), dtype=np.float64)
+    nonempty = np.flatnonzero(counts > 0)
+    if len(nonempty) == 0:
+        return out
+    n = counts[nonempty]
+    pos = q * (n - 1)
+    lo = np.floor(pos).astype(np.int32)
+    hi = np.ceil(pos).astype(np.int32)
+    frac = pos - lo
+    lo_vals = np.empty(len(nonempty), dtype=np.float64)
+    hi_vals = np.empty(len(nonempty), dtype=np.float64)
+    for idx, draw_idx in enumerate(nonempty):
+        row = cs[draw_idx]
+        lo_j = int(row.searchsorted(lo[idx] + 1, side="left"))
+        lo_vals[idx] = sorted_heights[lo_j]
+        if hi[idx] == lo[idx]:
+            hi_vals[idx] = sorted_heights[lo_j]
+        else:
+            hi_j = int(row.searchsorted(hi[idx] + 1, side="left"))
+            hi_vals[idx] = sorted_heights[hi_j]
+    diff = hi_vals - lo_vals
+    vals = lo_vals + diff * frac
+    vals = np.where(frac >= 0.5, hi_vals - diff * (1.0 - frac), vals)
+    out[nonempty] = vals
+    return out
+
+
+def compute_kpis_batch(
+    objects: Sequence[UrbanObjectState],
+    state_matrix: np.ndarray,
+    requested_kpis: Sequence[str] = DEFAULT_KPIS,
+    *,
+    geometry: KpiGeometry | None = None,
+) -> dict[str, np.ndarray]:
+    """Vectorised KPI computation across all Monte Carlo draws simultaneously.
+
+    `state_matrix` has integer CanonicalState indices (`0..len(CanonicalState)-1`)
+    of shape `(draws, len(objects))`. Returns `{kpi: float64 array of shape (draws,)}`
+    for every KPI in `requested_kpis`.
+    """
+
+    requested = set(requested_kpis)
+    draws = state_matrix.shape[0]
+    geom = geometry if geometry is not None else prepare_kpi_geometry(objects)
+    out: dict[str, np.ndarray] = {}
+
+    if "completed_count" in requested:
+        out["completed_count"] = np.count_nonzero(state_matrix == _IDX_STABLE, axis=1).astype(np.float64)
+    if "active_construction_count" in requested:
+        out["active_construction_count"] = np.count_nonzero(state_matrix == _IDX_ACTIVE, axis=1).astype(np.float64)
+    if "stalled_count" in requested:
+        out["stalled_count"] = np.count_nonzero(state_matrix == _IDX_STALLED, axis=1).astype(np.float64)
+    if "vacant_count" in requested:
+        out["vacant_count"] = np.count_nonzero(state_matrix == _IDX_VACANT, axis=1).astype(np.float64)
+    if "demolished_count" in requested:
+        out["demolished_count"] = np.count_nonzero(state_matrix == _IDX_DEMOLISHED, axis=1).astype(np.float64)
+    if "empty_or_parking_area_m2" in requested:
+        out["empty_or_parking_area_m2"] = (state_matrix == _IDX_EMPTY).astype(np.float64) @ geom.areas
+
+    need_gfa = "estimated_gross_floor_area_m2" in requested
+    need_frac = "built_land_fraction" in requested
+    need_p50 = "height_p50_m" in requested
+    need_p90 = "height_p90_m" in requested
+    if need_gfa or need_frac or need_p50 or need_p90:
+        built = (state_matrix < 5) if _BUILT_CONTIGUOUS else _BUILT_LUT[state_matrix]
+        if need_gfa or need_frac:
+            built_f64 = built.astype(np.float64)
+            if need_gfa:
+                out["estimated_gross_floor_area_m2"] = built_f64 @ geom.area_floors
+            if need_frac:
+                if geom.total_area:
+                    # The matrix product and `areas.sum()` add in different orders, so
+                    # a fully built draw can land one ulp off 1.0 and miss a `>= 1`
+                    # target. Nothing unbuilt with any area means exactly 1.0.
+                    fraction = np.minimum((built_f64 @ geom.areas) / geom.total_area, 1.0)
+                    fraction[(built | (geom.areas == 0)).all(axis=1)] = 1.0
+                    out["built_land_fraction"] = fraction
+                else:
+                    out["built_land_fraction"] = np.zeros(draws, dtype=np.float64)
+        if need_p50 or need_p90:
+            if len(geom.sorted_height_idx) == 0:
+                if need_p50:
+                    out["height_p50_m"] = np.zeros(draws, dtype=np.float64)
+                if need_p90:
+                    out["height_p90_m"] = np.zeros(draws, dtype=np.float64)
+            else:
+                built_h = built[:, geom.sorted_height_idx]
+                cs = np.cumsum(built_h, axis=1, dtype=np.int32)
+                counts = cs[:, -1]
+                if need_p50:
+                    out["height_p50_m"] = _quantiles_from_sorted_mask(cs, counts, geom.sorted_heights, 0.50)
+                if need_p90:
+                    out["height_p90_m"] = _quantiles_from_sorted_mask(cs, counts, geom.sorted_heights, 0.90)
+    return out
+
+
+# One-entry cache keyed on the object list's identity: external callers that
+# invoke compute_kpis in a loop over the same list reuse static geometry arrays.
 _geometry_cache: tuple[object, tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None
 
 

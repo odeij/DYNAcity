@@ -171,6 +171,7 @@ button { cursor: pointer; touch-action: manipulation; }
 .legend-row.toggle { grid-template-columns: 14px 12px 1fr auto; cursor: pointer; }
 .legend-row.toggle input { margin: 0; }
 .legend-row .sw.dot { border-radius: 50%; }
+.legend-row.toggle.plain { grid-template-columns: 14px 1fr auto; }
 .legend-group { margin: 10px 0 2px; color: var(--ink-2); font-size: 11.5px; font-weight: 600; }
 .ramp { height: 10px; border-radius: 999px; margin: 6px 0 4px; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.3); }
 .ramp-labels { display: flex; justify-content: space-between; color: var(--ink-3); font-size: 11px; font-variant-numeric: tabular-nums; }
@@ -558,6 +559,7 @@ button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-v
   <div class="tabs" role="tablist" aria-label="Map lens">
     <button class="tab" role="tab" data-lens="observed" aria-selected="true">Observed</button>
     <button class="tab" role="tab" data-lens="key" aria-selected="false" hidden>Key buildings</button>
+    <button class="tab" role="tab" data-lens="clusters" aria-selected="false" hidden>Clusters</button>
     <button class="tab" role="tab" data-lens="forecast" aria-selected="false">Forecast +2y</button>
     <button class="tab" role="tab" data-lens="change" aria-selected="false">Change risk</button>
     <button class="tab" role="tab" data-lens="delta" aria-selected="false" hidden>Δ vs baseline</button>
@@ -760,6 +762,7 @@ function fill(b) {
   if (ui.lens === 'observed') {
     if (ui.statusColours) rgb = mix(rgb, hex(STATES[b.state].color), 0.6);
   } else if (ui.lens === 'key') rgb = keyBuildingColour(b);
+  else if (ui.lens === 'clusters') rgb = mix(rgb, [236, 236, 232], 0.5);
   else if (ui.lens === 'forecast') { const p = activeP(b); rgb = p ? hex(STATES[argmax(p)].color) : hex(NO_DATA); }
   else if (ui.lens === 'change') { const p = activeP(b); rgb = p ? rampColor(leaveProb(p, b.state)) : hex(NO_DATA); }
   else { const d = deltaFor(b); rgb = d === null ? hex(NO_DATA) : divergeColor(d); }
@@ -1490,8 +1493,8 @@ function setSatellite(on, imagery = ui.imagery) {
   applySatellite(); render();
 }
 // Animation frames rebuild only the moving layers (cars, pedestrians) on top
-// of the city layers.
-let baseLayers = [], fxRaf = 0;
+// of the cached city and static overlay layers.
+let baseLayers = [], staticStreetLayers = [], staticIntersectionLayers = [], staticPlanningLayers = [], staticMobilityLayers = [], staticAnnotationLayers = [], staticTrafficFrame = null, fxRaf = 0;
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 // Outlines draw over the buildings so a footprint is never hidden; fills stay
 // behind them so the colouring on the buildings still reads.
@@ -1539,13 +1542,29 @@ const GLOW = { ...SOFT, blend: true, blendColorOperation: 'add', blendColorSrcFa
 // past the asphalt onto the basemap brightens it rather than painting an
 // opaque dark patch over it.
 const BEAM = { ...GLOW, blendAlphaSrcFactor: 'zero', blendAlphaDstFactor: 'one' };
-function render() { if (!deckgl) return; applyNight(); baseLayers = layers(); viewGeometryKey=sceneCameraKey(); viewGeometryTime=performance.now(); drawFx(); renderGranitePanel(); }
+function rebuildStaticLayers() {
+  staticStreetLayers = streetDetailLayers();
+  staticPlanningLayers = planningLayers();
+  rebuildTrafficFrameLayers();
+  staticAnnotationLayers = [...osmPlaceLayers(), ...facilityLayers(), ...clusterLayers()];
+}
+// The two groups that read trafficFrames[0]: junction paint (from the signals' lanes, whether or not the
+// lights are shown) and the signal lamps.
+function rebuildTrafficFrameLayers() {
+  staticTrafficFrame = trafficFrames[0] ?? null;
+  staticIntersectionLayers = intersectionDetailLayers();
+  staticMobilityLayers = mobilityLayers();
+}
+function render() { if (!deckgl) return; applyNight(); baseLayers = layers(); viewGeometryKey=sceneCameraKey(); viewGeometryTime=performance.now(); rebuildStaticLayers(); drawFx(); renderGranitePanel(); }
 function drawFx() {
   // While the 2D planner covers the page there is nothing to draw.
   if (!deckgl || plan2d.hidden) return;
   const now = performance.now();
   refreshCameraGeometry(now);
-  deckgl.setProps({ layers: plan2dFlatten([...baseLayers, ...streetDetailLayers(), ...intersectionDetailLayers(), ...planningLayers(), ...carLayers(now), ...pedestrianLayers(now), ...mobilityLayers(), ...osmPlaceLayers(), ...facilityLayers()]) });
+  const movingCars = carLayers(now);
+  const movingPeople = pedestrianLayers(now);
+  if (ui.traffic && (trafficFrames[0] ?? null) !== staticTrafficFrame) rebuildTrafficFrameLayers();
+  deckgl.setProps({ layers: plan2dFlatten([...baseLayers, ...staticStreetLayers, ...staticIntersectionLayers, ...staticPlanningLayers, ...movingCars, ...movingPeople, ...staticMobilityLayers, ...staticAnnotationLayers]) });
 }
 function animate() {
   cancelAnimationFrame(fxRaf);
@@ -1575,27 +1594,44 @@ function animate() {
 // Slow-device fallback for shadows: while the camera moves, time the gaps between
 // animation frames; if the median of 45 moving frames is over 50 ms (under 20 fps),
 // shadows switch themselves off. #shadows=force keeps them on for measurements.
+// Runs only between MapLibre movestart and moveend so idle tabs schedule zero rAFs.
 let shadowAuto = !/(^|&)shadows=(force|off)/.test(location.hash.slice(1));
+let shadowWatchRaf = 0;
 function watchShadowFrames() {
+  if (!map) return;
   const gaps = []; let last = 0;
-  const tick = (now) => {
-    if (shadowAuto && shadowsOn() && map?.isMoving()) {
-      if (last && now - last < 250) gaps.push(now - last);
-      if (gaps.length >= 45) {
-        gaps.sort((a, b) => a - b);
-        if (gaps[22] > 50) {
-          ui.shadows = false;
-          const button = $('t-shadows');
-          button.setAttribute('aria-pressed', 'false'); button.title = 'Switched off: slow frames while moving';
-          console.warn(`Sun shadows switched off: median frame gap ${gaps[22].toFixed(0)} ms while moving`);
-          render();
-        }
-        gaps.length = 0;
-      }
-    } else gaps.length = 0;
-    last = now; requestAnimationFrame(tick);
+  const stop = () => {
+    if (shadowWatchRaf) { cancelAnimationFrame(shadowWatchRaf); shadowWatchRaf = 0; }
+    gaps.length = 0; last = 0;
   };
-  requestAnimationFrame(tick);
+  const tick = (now) => {
+    shadowWatchRaf = 0;
+    if (!shadowAuto || !shadowsOn() || !map?.isMoving()) { stop(); return; }
+    if (last && now - last < 250) gaps.push(now - last);
+    if (gaps.length >= 45) {
+      gaps.sort((a, b) => a - b);
+      if (gaps[22] > 50) {
+        ui.shadows = false;
+        const button = $('t-shadows');
+        button.setAttribute('aria-pressed', 'false'); button.title = 'Switched off: slow frames while moving';
+        console.warn(`Sun shadows switched off: median frame gap ${gaps[22].toFixed(0)} ms while moving`);
+        stop();
+        render();
+        return;
+      }
+      gaps.length = 0;
+    }
+    last = now;
+    shadowWatchRaf = requestAnimationFrame(tick);
+  };
+  const start = () => {
+    if (!shadowAuto || !shadowsOn() || shadowWatchRaf) return;
+    gaps.length = 0; last = 0;
+    shadowWatchRaf = requestAnimationFrame(tick);
+  };
+  map.on('movestart', start);
+  map.on('moveend', stop);
+  if (map.isMoving()) start();
 }
 
 // Seeded per-key randomness, so the same car or tree always looks the same.
@@ -3573,6 +3609,7 @@ function initScene() {
     deckgl = new deck.MapboxOverlay({ interleaved: false, ...deckProps() });
     map.addControl(deckgl);
     map.on('move',cameraChanged);map.on('moveend',() => { cameraMoveFinished(); if (typeof onStreetViewMoveEnd === 'function') onStreetViewMoveEnd(); });
+    watchShadowFrames();
     const imagery = DATA.basemap.imagery || [];
     $('t-sat').hidden = !imagery.length;
     $('sat-source').hidden = imagery.length < 2;
@@ -3660,6 +3697,11 @@ function showTip({ object, x, y }) {
   }
   if(object.feature?.properties?.context_group)object=object.feature;
   if (object.beirutModel != null || (beirutOverlay.data && object.b)) { heightTip(tip, object, x, y); return; }
+  if(object.clusterKind) {
+    tip.innerHTML=clusterTip(object);
+    tip.hidden=false;tip.style.left=`${Math.max(8,Math.min(x+16,innerWidth-tip.offsetWidth-10))}px`;
+    tip.style.top=`${Math.max(8,Math.min(y+16,innerHeight-tip.offsetHeight-10))}px`;return;
+  }
   if(object.properties?.facility) {
     tip.innerHTML=facilityTip(object);
     tip.hidden=false;tip.style.left=`${Math.max(8,Math.min(x+16,innerWidth-tip.offsetWidth-10))}px`;
@@ -3746,7 +3788,7 @@ function bandNote(f) {
 function renderStatus() {
   const f = ui.scenario?.forecast ?? DATA.forecast;
   const assumed = f?.evidence_level === 'assumption_based_scenario';
-  const label = ui.lens === 'observed' ? 'Observed records' : ui.lens === 'key' ? 'Mapped and listed services' : f ? evidenceLabel(f) : 'No model prediction';
+  const label = ui.lens === 'observed' ? 'Observed records' : ui.lens === 'key' ? 'Mapped and listed services' : ui.lens === 'clusters' ? 'Clustering results' : f ? evidenceLabel(f) : 'No model prediction';
   $('status').innerHTML = `<span class="badge ${assumed ? 'assumed' : ''}"><i></i>${label}</span>`;
 }
 
@@ -3762,6 +3804,8 @@ function renderLegend() {
   let body = '';
   if (ui.lens === 'key') {
     body = keyBuildingsLegend();
+  } else if (ui.lens === 'clusters') {
+    body = clustersLegend();
   } else if (ui.lens === 'observed' || ui.lens === 'forecast') {
     const c = ui.lens === 'observed' ? counts((b) => b.state) : counts((b) => { const p = activeP(b); return p ? argmax(p) : null; });
     const title = ui.lens === 'observed' ? `Recorded building states` : `Most likely state in 2 years${ui.scenario ? ' · scenario' : ''}`;
@@ -3806,7 +3850,7 @@ function fmtChange(value, unit) {
 }
 function renderDock() {
   const dock = $('dock');
-  dock.hidden = (ui.lens === 'observed' || ui.lens === 'key') && $('p-kpis').hidden;
+  dock.hidden = (ui.lens === 'observed' || ui.lens === 'key' || ui.lens === 'clusters') && $('p-kpis').hidden;
   if (!baselineForecast()) { dock.innerHTML = '<span class="empty">Run a scenario to see its forecast and baseline comparison.</span>'; return; }
   const horizons = [...new Set(baselineForecast().kpis.map((k) => k.year_offset))].sort((a, b) => a - b);
   if (!horizons.includes(ui.horizon)) ui.horizon = horizons[0];
@@ -3934,7 +3978,8 @@ function setLens(lens) {
   document.querySelectorAll('.tab').forEach((t) => { t.setAttribute('aria-selected', String(t.dataset.lens === lens)); t.tabIndex = t.dataset.lens === lens ? 0 : -1; });
   renderStatus(); renderLegend(); renderDock(); render();
   // The key-buildings colours mean nothing without their legend and toggles.
-  if (lens === 'key') togglePanel('p-legend', $('t-legend'), true);
+  if (lens === 'key' || lens === 'clusters') togglePanel('p-legend', $('t-legend'), true);
+  if (lens === 'clusters') loadClusters();
 }
 function togglePanel(id, button, force) {
   const el = $(id);
@@ -4188,13 +4233,13 @@ function wire() {
   $('t-canopy').onclick = () => setCanopyReview(!ui.canopyReview);
   $('t-granite').onclick = () => setGranitePreview(!ui.granitePanel);
   $('t-shadows').onclick = () => { shadowAuto = false; ui.shadows = !ui.shadows; $('t-shadows').setAttribute('aria-pressed', String(ui.shadows)); $('t-shadows').title = ''; render(); };
-  watchShadowFrames();
   $('t-2d').onclick = () => { ui.topDown = !ui.topDown; $('t-2d').setAttribute('aria-pressed', String(ui.topDown)); flyTo(ui.topDown ? { pitch: 0, bearing: 0 } : {}); };
   $('t-sat').onclick = () => setSatellite(!ui.satellite);
   // Picking a date switches the satellite view on with that imagery.
   $('sat-source').onchange = (e) => setSatellite(true, Number(e.target.value));
   $('t-legend').onclick = (e) => togglePanel('p-legend', e.currentTarget);
   $('p-legend').addEventListener('change', (e) => {
+    if (clusterLegendChange(e)) return;
     const kind = e.target.dataset?.facility;
     if (!kind) return;
     toggleFacility(kind, e.target.checked);
@@ -4318,6 +4363,7 @@ if (!DATA || !DATA.buildings?.length || typeof deck === 'undefined') {
   renderSources();
   if (!DATA.forecast) document.querySelectorAll('[data-lens="forecast"],[data-lens="change"]').forEach((t) => (t.hidden = true));
   document.querySelector('[data-lens="key"]').hidden = !DATA.facilities;
+  document.querySelector('[data-lens="clusters"]').hidden = !DATA.clustering;
   // Detail panels start collapsed so the city stays visible.
   $('t-traffic').hidden = !DATA.traffic;
   $('t-people').hidden = !DATA.pedestrians;

@@ -238,6 +238,9 @@ def plan(engine: ForecastEngine, request: PlanningRequest, *, backcast_size: int
             "are best among those evaluated, not guaranteed global optima."
         )
 
+    # Share the precomputed snapshot transition table and geometry across every
+    # candidate evaluation instead of rebuilding frames and predictions each time.
+    prepared = engine.prepare(request.snapshot)
     candidates: list[CandidateResult] = []
     for index, combo in enumerate(combos):
         interventions, settings, intensity = [], [], 0.0
@@ -250,7 +253,7 @@ def plan(engine: ForecastEngine, request: PlanningRequest, *, backcast_size: int
                 intervention_id=option.lever.intervention_id, log_odds_delta=delta, active_step=step
             ))
             intensity += abs(delta) * scope
-        forecast = engine.forecast(ForecastRequest(
+        forecast_request = ForecastRequest(
             snapshot=request.snapshot,
             scenario=ScenarioSpec(
                 scenario_id=f"{request.scenario_id}-{index:04d}",
@@ -262,17 +265,18 @@ def plan(engine: ForecastEngine, request: PlanningRequest, *, backcast_size: int
             ),
             draws=request.draws,
             seed=request.seed,
-        ))
+        )
+        _, kpis = engine._rollout(forecast_request, prepared, include_transitions=False)
         margins = {}
         for target in request.targets:
-            value = _value(forecast.kpis, target.kpi, target.year_offset, target.statistic)
+            value = _value(kpis, target.kpi, target.year_offset, target.statistic)
             margin = value - target.value if target.operator == ">=" else target.value - value
             margins[f"{target.kpi}@{target.year_offset}y {target.operator} {target.value:g} ({target.statistic})"] = margin
         candidates.append(CandidateResult(
             candidate_id="bau" if not settings else f"c{index:04d}",
             settings=settings,
             intensity=round(intensity, 6),
-            kpis=forecast.kpis,
+            kpis=kpis,
             meets_targets=all(m >= 0 for m in margins.values()),
             target_margins=margins,
         ))

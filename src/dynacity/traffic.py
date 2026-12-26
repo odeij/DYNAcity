@@ -44,6 +44,8 @@ from __future__ import annotations
 
 import json
 import math
+import threading
+from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -323,7 +325,8 @@ def _overpass(query: str, url: str) -> dict:
         try:
             with urllib.request.urlopen(request, timeout=180) as response:
                 return json.loads(response.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            # ValueError: a busy server can answer 200 with an HTML page, not JSON.
             last = exc
             time.sleep(2 + 3 * attempt)
     raise RuntimeError(f"Overpass did not answer: {last}")
@@ -1059,35 +1062,176 @@ def _turn_graph(model: TrafficModel) -> tuple[np.ndarray, ...]:
     return road, start, end, pairs[:, 0], pairs[:, 1]
 
 
+@_cached
+def _contracted_template(model: TrafficModel) -> tuple[Any, ...]:
+    """Contract unbanned junctions to single vertices; split only turn-banned approaches.
+
+    Unbanned junctions (e.g. 7,361 of 7,383 in Beirut) become single vertices
+    `0..N-1`. Only incoming road directions `(from_road, via)` that participate
+    in `model.turn_bans` receive a dedicated sub-vertex `sub[d]`, and only the
+    <=26 junctions that appear as a ban's `via` node receive a dedicated
+    zero-out-degree sink vertex `sink_of[v]` so trips can terminate at `v`
+    without bypassing the turn ban. Parallel edges between the same `(src, dst)`
+    vertices are tracked explicitly so `_directed` keeps the quickest open road.
+    """
+
+    road, start, end, _turn_from, _turn_to = _turn_graph(model)
+    nodes = model.node_count
+    banned = {(int(a), int(v), int(b)) for a, v, b in model.turn_bans}
+    banned_nodes = sorted({v for _, v, _ in banned})
+    banned_approaches = {(r, v) for r, v, _ in banned}
+
+    leaving: dict[int, list[int]] = {}
+    for d in range(len(road)):
+        leaving.setdefault(int(start[d]), []).append(d)
+
+    next_vertex = nodes
+    sub_of_dir: dict[int, int] = {}
+    for d in range(len(road)):
+        if (int(road[d]), int(end[d])) in banned_approaches:
+            sub_of_dir[d] = next_vertex
+            next_vertex += 1
+
+    sink_vertex = np.arange(nodes, dtype=np.int64)
+    for v in banned_nodes:
+        sink_vertex[v] = next_vertex
+        next_vertex += 1
+    size = next_vertex
+
+    dst_of_dir = [sub_of_dir.get(d, int(end[d])) for d in range(len(road))]
+
+    # Collect every possible contracted arc grouped by (src, dst).
+    grouped: dict[tuple[int, int], list[int]] = {}
+    for d in range(len(road)):
+        s_v, t_v = int(start[d]), dst_of_dir[d]
+        if s_v == t_v:
+            continue
+        grouped.setdefault((s_v, t_v), []).append(d)
+
+    for d, sub_v in sub_of_dir.items():
+        via = int(end[d])
+        r_from = int(road[d])
+        for b in leaving.get(via, ()):
+            if (r_from, via, int(road[b])) not in banned:
+                t_v = dst_of_dir[b]
+                if sub_v != t_v:
+                    grouped.setdefault((sub_v, t_v), []).append(b)
+
+    for v in banned_nodes:
+        sv = int(sink_vertex[v])
+        grouped[(v, sv)] = [-1]
+    for d, sub_v in sub_of_dir.items():
+        via = int(end[d])
+        grouped[(sub_v, int(sink_vertex[via]))] = [-1]
+
+    ordered = sorted(grouped.items())
+    edge_count = len(ordered)
+    unique_rows = np.empty(edge_count, dtype=np.int32)
+    unique_cols = np.empty(edge_count, dtype=np.int32)
+    edge_dir = np.empty(edge_count, dtype=np.int32)
+    parallel_slots: list[tuple[int, int, tuple[int, ...]]] = []
+    edge_road_map: dict[int, int] = {}
+
+    for idx, ((src_v, dst_v), dirs) in enumerate(ordered):
+        unique_rows[idx] = src_v
+        unique_cols[idx] = dst_v
+        key = src_v * size + dst_v
+        if len(dirs) == 1:
+            d0 = dirs[0]
+            edge_dir[idx] = d0
+            edge_road_map[key] = int(road[d0]) if d0 >= 0 else -1
+        else:
+            edge_dir[idx] = -2
+            edge_road_map[key] = -2
+            parallel_slots.append((idx, key, tuple(dirs)))
+
+    return (
+        road.astype(np.int32),
+        unique_rows,
+        unique_cols,
+        edge_dir,
+        tuple(parallel_slots),
+        edge_road_map,
+        sink_vertex,
+        size,
+    )
+
+
 def _directed(model: TrafficModel, hour: int, disruption: RoadDisruption | None) -> tuple[Any, tuple]:
     """Sparse travel-time graph (seconds) that only turns where OSM allows it.
 
-    Junction n is a trip start at vertex n and a trip end at vertex
-    nodes + n; road direction d is vertex 2 × nodes + d. A trip leaves its
-    start onto any open road away from it, turns only where allowed, and
-    reaches its end from any road into it. Returns the graph and what
-    `_path_roads` needs to read routes back.
+    Unbanned junctions are represented directly as single vertices `0..nodes-1`,
+    while only junctions participating in `model.turn_bans` are split into
+    incoming-direction sub-vertices and dedicated sinks. A trip leaves junction
+    `n` from vertex `n` and ends at `sink_vertex[n]`. Returns the graph and the
+    lookup tuple `_path_roads` needs to read routes back.
     """
 
     from scipy.sparse import csr_matrix
 
-    road, start, end, turn_from, turn_to = _turn_graph(model)
-    speed = model.speed_kmh[:, hour % 24].copy()
-    keep = np.ones(len(model), dtype=bool)
+    (
+        road,
+        unique_rows,
+        unique_cols,
+        edge_dir,
+        parallel_slots,
+        edge_road_map,
+        sink_vertex,
+        size,
+    ) = _contracted_template(model)
+
+    speed = model.speed_kmh[:, hour % 24]
     if disruption is not None:
-        speed *= disruption.speed_factor
-        keep &= ~disruption.closed
+        speed = speed * disruption.speed_factor
+        keep = ~disruption.closed
+    else:
+        keep = None
     seconds = model.length_m / (np.maximum(speed, 1.0) / 3.6)
-    nodes, base = model.node_count, 2 * model.node_count
-    cost, open_ = np.maximum(seconds[road], 1e-3), keep[road]
-    dirs = np.flatnonzero(open_)
-    turn = open_[turn_from] & open_[turn_to]
-    rows = np.concatenate([start[dirs], base + turn_from[turn], base + dirs])
-    cols = np.concatenate([base + dirs, base + turn_to[turn], nodes + end[dirs]])
-    # Arriving costs nothing; scipy drops explicit zeros, so a millisecond.
-    vals = np.concatenate([cost[dirs], cost[turn_to[turn]], np.full(len(dirs), 1e-3)])
-    size = base + len(road)
-    return csr_matrix((vals, (rows, cols)), shape=(size, size)), (road, nodes)
+    dir_cost = np.maximum(seconds[road], 1e-3)
+
+    safe_dir = np.maximum(edge_dir, 0)
+    is_single = edge_dir >= 0
+    edge_cost = np.where(is_single, dir_cost[safe_dir], 1e-3)
+    if keep is None:
+        edge_open = np.ones(len(edge_dir), dtype=bool)
+    else:
+        dir_open = keep[road]
+        edge_open = np.where(is_single, dir_open[safe_dir], True)
+
+    parallel_roads: dict[int, int] = {}
+    if parallel_slots:
+        for e_idx, key, candidate_dirs in parallel_slots:
+            best_d = -1
+            best_c = math.inf
+            for d in candidate_dirs:
+                if keep is None or keep[road[d]]:
+                    c = float(dir_cost[d])
+                    if c < best_c:
+                        best_c = c
+                        best_d = d
+            if best_d >= 0:
+                edge_open[e_idx] = True
+                edge_cost[e_idx] = best_c
+                parallel_roads[key] = int(road[best_d])
+            else:
+                edge_open[e_idx] = False
+
+    if bool(edge_open.all()):
+        open_rows = unique_rows
+        open_cols = unique_cols
+        open_costs = edge_cost
+    else:
+        open_rows = unique_rows[edge_open]
+        open_cols = unique_cols[edge_open]
+        open_costs = edge_cost[edge_open]
+
+    counts = np.bincount(open_rows, minlength=size)
+    indptr = np.empty(size + 1, dtype=np.int32)
+    indptr[0] = 0
+    np.cumsum(counts, out=indptr[1:])
+    graph = csr_matrix((open_costs, open_cols, indptr), shape=(size, size), copy=False)
+    graph.has_sorted_indices = True
+    return graph, (edge_road_map, parallel_roads, sink_vertex, size)
 
 
 def _junction_graph(model: TrafficModel, hour: int) -> Any:
@@ -1112,14 +1256,25 @@ def _junction_graph(model: TrafficModel, hour: int) -> Any:
 def _path_roads(predecessors: np.ndarray, origin: int, target: int, arcs: tuple) -> list[int]:
     """Roads from junction `origin` to junction `target`, end first, on a `_directed` graph."""
 
-    road, nodes = arcs
-    roads, vertex = [], nodes + int(target)
+    edge_road_map, parallel_roads, sink_vertex, size = arcs
+    origin = int(origin)
+    target = int(target)
+    if origin == target:
+        return []
+    roads: list[int] = []
+    append = roads.append
+    vertex = int(sink_vertex[target])
+    pred = memoryview(predecessors) if predecessors.flags.c_contiguous else predecessors
     while vertex != origin:
-        prev = int(predecessors[vertex])
+        prev = int(pred[vertex])
         if prev < 0:
             return []
-        if prev >= 2 * nodes:
-            roads.append(int(road[prev - 2 * nodes]))
+        key = prev * size + vertex
+        r = edge_road_map[key]
+        if r == -2:
+            r = parallel_roads[key]
+        if r >= 0:
+            append(r)
         vertex = prev
     return roads
 
@@ -1157,9 +1312,18 @@ def traffic_impact(
     """
 
     if samples > 1:
+        after_shared = _directed(model, hour % 24, disruption)
         runs = [
-            _traffic_impact(model, disruption, hour=hour, origins=origins, per_origin=per_origin,
-                            seed=seed + k, congestion=congestion)
+            _traffic_impact(
+                model,
+                disruption,
+                hour=hour,
+                origins=origins,
+                per_origin=per_origin,
+                seed=seed + k,
+                congestion=congestion,
+                _after=after_shared,
+            )
             for k in range(samples)
         ]
         order = sorted(range(samples), key=lambda k: runs[k]["delay_min"]["p50"])
@@ -1175,6 +1339,111 @@ def traffic_impact(
     return result
 
 
+def _hour_context(model: TrafficModel, hour: int) -> tuple[Any, ...]:
+    """Cached hour-level connected-component distribution, undisrupted graph, and flows."""
+
+    from scipy.sparse.csgraph import connected_components
+
+    conn_key = ("connected", hour)
+    conn = model._graph_cache.get(conn_key)
+    if conn is not None:
+        return conn
+    _, labels = connected_components(_junction_graph(model, hour), directed=True, connection="strong")
+    main = np.bincount(labels).argmax()
+    weight = np.zeros(model.node_count)
+    busy = (model.readings + 1.0) * model.length_m
+    np.add.at(weight, model.u, busy)
+    np.add.at(weight, model.v, busy)
+    weight[labels != main] = 0.0
+    candidates = np.flatnonzero(weight > 0)
+    if len(candidates) < 2:
+        raise ValueError("road network too small to sample trips")
+    p = weight[candidates] / weight[candidates].sum()
+    before, arcs_before = _directed(model, hour, None)
+    flow = background_flow(model)[:, hour]
+    counted = estimated_flow(model)[:, hour] if model.class_hour_readings else np.full(len(model), np.nan)
+    cap = np.maximum(capacity_of(model), 1.0)
+    usual = 1.0 + BPR_ALPHA * (flow / cap) ** BPR_BETA
+    ceiling = model.free_kmh / np.maximum(model.speed_kmh[:, hour], 1.0)
+    conn = (candidates, p, before, arcs_before, flow, counted, cap, usual, ceiling)
+    model._graph_cache[conn_key] = conn
+    return conn
+
+
+# Baselines kept per model: 8 hours of the 3-sample impact the viewer asks for.
+_BASELINE_CACHE_LIMIT = 24
+# Guards every model's baseline cache; held only for dictionary operations.
+_BASELINE_CACHE_LOCK = threading.Lock()
+
+
+def _baseline_bundle(
+    model: TrafficModel,
+    hour: int,
+    origins: int,
+    per_origin: int,
+    seed: int,
+) -> tuple[Any, ...]:
+    """Undisrupted baseline trips, loads, and BPR parameters per (hour, origins, per_origin, seed).
+
+    The most recent `_BASELINE_CACHE_LIMIT` are kept. Each trip carries its own
+    usual travel time; the full origins × junctions matrix it came from is several
+    MB and is dropped.
+    """
+
+    from scipy.sparse.csgraph import dijkstra
+
+    cache_key = (hour, origins, per_origin, seed)
+    with _BASELINE_CACHE_LOCK:
+        cache = model._graph_cache.setdefault("baseline", OrderedDict())
+        cached = cache.get(cache_key)
+        if cached is not None:
+            cache.move_to_end(cache_key)
+            return cached
+
+    candidates, p, before, arcs_before, flow, counted, cap, usual, ceiling = _hour_context(model, hour)
+    sink_vertex = arcs_before[2]
+
+    rng = np.random.default_rng(seed)
+    starts = rng.choice(candidates, size=min(origins, len(candidates)), replace=False, p=p)
+    ends = rng.choice(candidates, size=(len(starts), per_origin), p=p)
+
+    dist_before, pred_before = dijkstra(before, indices=starts, return_predecessors=True)
+
+    trips = []  # (row, origin, target, target_vertex, usual route array)
+    usual_s: list[float] = []  # usual travel time of each trip, seconds
+    load = np.zeros(len(model))
+    for k, origin in enumerate(starts):
+        for target in ends[k]:
+            if target == origin:
+                continue
+            target_v = int(sink_vertex[target])
+            if not np.isfinite(dist_before[k, target_v]):
+                continue
+            path = np.asarray(_path_roads(pred_before[k], origin, target, arcs_before), dtype=np.intp)
+            np.add.at(load, path, 1)
+            trips.append((k, int(origin), int(target), target_v, path))
+            usual_s.append(float(dist_before[k, target_v]))
+
+    # Every sampled trip stands for the same number of vehicles per hour,
+    # chosen so the sample reproduces the flow on the counted roads:
+    # vehicle-km per hour ÷ sampled trip-km. A trip over a closed road takes
+    # its vehicles along its detour. (Giving each trip its closed road's flow
+    # ÷ the trips sampled there instead lets a rarely sampled segment hand
+    # one trip its whole flow, and inflates the diversion several-fold.)
+    basis = np.isfinite(counted) & (load > 0)
+    if not basis.any():
+        basis = load > 0
+    per_trip = float((flow[basis] * model.length_m[basis]).sum() / max((load[basis] * model.length_m[basis]).sum(), 1e-9))
+
+    bundle = (starts, np.asarray(usual_s), trips, load, per_trip, flow, counted, cap, usual, ceiling)
+    with _BASELINE_CACHE_LOCK:
+        cache[cache_key] = bundle
+        cache.move_to_end(cache_key)
+        while len(cache) > _BASELINE_CACHE_LIMIT:
+            cache.popitem(last=False)
+    return bundle
+
+
 def _traffic_impact(
     model: TrafficModel,
     disruption: RoadDisruption,
@@ -1184,6 +1453,7 @@ def _traffic_impact(
     per_origin: int,
     seed: int,
     congestion: bool,
+    _after: tuple[Any, tuple] | None = None,
 ) -> dict[str, Any]:
     """One trip sample routed before and after the disruption (see `traffic_impact`).
 
@@ -1208,90 +1478,71 @@ def _traffic_impact(
     detour traffic delays.
     """
 
-    from scipy.sparse.csgraph import connected_components, dijkstra
+    from scipy.sparse.csgraph import dijkstra
 
     hour = hour % 24
-    before, arcs_before = _directed(model, hour, None)
-    after, arcs_after = _directed(model, hour, disruption)
-    # Distances are read at a junction's trip-end vertex (`_directed`).
-    sink = model.node_count
-    _, labels = connected_components(_junction_graph(model, hour), directed=True, connection="strong")
-    main = np.bincount(labels).argmax()
-    weight = np.zeros(model.node_count)
-    busy = (model.readings + 1.0) * model.length_m
-    np.add.at(weight, model.u, busy)
-    np.add.at(weight, model.v, busy)
-    weight[labels != main] = 0.0
-    rng = np.random.default_rng(seed)
-    candidates = np.flatnonzero(weight > 0)
-    if len(candidates) < 2:
-        raise ValueError("road network too small to sample trips")
-    p = weight[candidates] / weight[candidates].sum()
-    starts = rng.choice(candidates, size=min(origins, len(candidates)), replace=False, p=p)
-    ends = rng.choice(candidates, size=(len(starts), per_origin), p=p)
+    (
+        starts,
+        trip_usual_s,
+        trips,
+        load,
+        per_trip,
+        flow,
+        counted,
+        cap,
+        usual,
+        ceiling,
+    ) = _baseline_bundle(model, hour, origins, per_origin, seed)
 
-    dist_before, pred_before = dijkstra(before, indices=starts, return_predecessors=True)
+    after, arcs_after = _after if _after is not None else _directed(model, hour, disruption)
     dist_after, pred_after = dijkstra(after, indices=starts, return_predecessors=True)
 
     touched = disruption.closed | (disruption.speed_factor < 0.999)
-    trips = []  # (row, origin, target, usual route)
-    load = np.zeros(len(model))
-    for k, origin in enumerate(starts):
-        for target in ends[k]:
-            if target == origin or not np.isfinite(dist_before[k, sink + target]):
-                continue
-            path = _path_roads(pred_before[k], origin, target, arcs_before)
-            np.add.at(load, path, 1)
-            trips.append((k, int(origin), int(target), path))
-
-    # Every sampled trip stands for the same number of vehicles per hour,
-    # chosen so the sample reproduces the flow on the counted roads:
-    # vehicle-km per hour ÷ sampled trip-km. A trip over a closed road takes
-    # its vehicles along its detour. (Giving each trip its closed road's flow
-    # ÷ the trips sampled there instead lets a rarely sampled segment hand
-    # one trip its whole flow, and inflates the diversion several-fold.)
-    flow = background_flow(model)[:, hour]
-    counted = estimated_flow(model)[:, hour] if model.class_hour_readings else np.full(len(model), np.nan)
-    basis = np.isfinite(counted) & (load > 0)
-    if not basis.any():
-        basis = load > 0
-    per_trip = float((flow[basis] * model.length_m[basis]).sum() / max((load[basis] * model.length_m[basis]).sum(), 1e-9))
-    cap = np.maximum(capacity_of(model), 1.0)
-    usual = 1.0 + BPR_ALPHA * (flow / cap) ** BPR_BETA
-    # A road that traffic leaves speeds up, but no faster than its free-flow speed.
-    ceiling = model.free_kmh / np.maximum(model.speed_kmh[:, hour], 1.0)
 
     def jam_of(change: np.ndarray) -> np.ndarray:
         # Speed multiplier from the BPR curve, the changed volume against the
         # usual one: below 1 where detours add traffic, above 1 where it left.
         return np.minimum(usual / (1.0 + BPR_ALPHA * (np.maximum(flow + change, 0.0) / cap) ** BPR_BETA), ceiling)
 
-    def network(change: np.ndarray) -> tuple[Any, dict]:
+    def network(change: np.ndarray) -> tuple[Any, tuple]:
         return _directed(model, hour, RoadDisruption(
             closed=disruption.closed, speed_factor=disruption.speed_factor * jam_of(change), reason=disruption.reason,
         ))
 
-    rerouted = [t for t in trips if disruption.closed[t[3]].any() and np.isfinite(dist_after[t[0], sink + t[2]])]
-    cut_vph = per_trip * sum(1 for t in trips if disruption.closed[t[3]].any() and not np.isfinite(dist_after[t[0], sink + t[2]]))
+    rerouted = [t for t in trips if disruption.closed[t[4]].any() and np.isfinite(dist_after[t[0], t[3]])]
+    cut_vph = per_trip * sum(1 for t in trips if disruption.closed[t[4]].any() and not np.isfinite(dist_after[t[0], t[3]]))
     diverted = per_trip * len(rerouted)
     # The detouring vehicles leave the open parts of their usual routes.
     left = np.zeros(len(model))
-    for _k, _origin, _target, path in rerouted:
+    for _k, _origin, _target, _tv, path in rerouted:
         np.add.at(left, path, per_trip)
     left[disruption.closed] = 0.0
     rows = sorted({t[0] for t in rerouted})
     row_of = {k: j for j, k in enumerate(rows)}
+    road_count = len(model)
 
-    def assign(graph: Any, arcs: dict) -> np.ndarray:
+    def assign(graph: Any, arcs: tuple) -> np.ndarray:
         """Vehicles per hour the detoured trips put on each road, each by its quickest route."""
 
-        out = np.zeros(len(model))
         _, pred = dijkstra(graph, indices=starts[rows], return_predecessors=True)
-        for k, origin, target, _path in rerouted:
-            np.add.at(out, _path_roads(pred[row_of[k]], origin, target, arcs), per_trip)
-        return out
+        hit_roads: list[int] = []
+        extend = hit_roads.extend
+        for k, origin, target, _tv, _path in rerouted:
+            extend(_path_roads(pred[row_of[k]], origin, target, arcs))
+        if not hit_roads:
+            return np.zeros(road_count)
+        return np.bincount(hit_roads, minlength=road_count) * per_trip
 
-    extra = assign(after, arcs_after) if rerouted else np.zeros(len(model))
+    # Step 1 reuses `pred_after` from the initial disrupted solve above instead
+    # of running an identical Dijkstra call on `after`.
+    if rerouted:
+        step1_roads: list[int] = []
+        extend = step1_roads.extend
+        for k, origin, target, _tv, _path in rerouted:
+            extend(_path_roads(pred_after[k], origin, target, arcs_after))
+        extra = np.bincount(step1_roads, minlength=road_count) * per_trip if step1_roads else np.zeros(road_count)
+    else:
+        extra = np.zeros(road_count)
     if congestion and rerouted:
         # Method of successive averages: route the detoured trips again on the
         # network their own traffic has loaded (and emptied), and average that
@@ -1313,16 +1564,16 @@ def _traffic_impact(
     # Minutes summed over sampled trips, for `vehicle_hours`: the usual trip
     # time of those cut off, and every delay to the others however small.
     cut_usual_min = spill_min = 0.0
-    for k, origin, target, path in trips:
+    for (k, origin, target, target_v, path), usual_s in zip(trips, trip_usual_s, strict=True):
         direct = bool(touched[path].any())
         if direct:
             affected += 1
-            if not np.isfinite(dist_final[k, sink + target]):
+            if not np.isfinite(dist_final[k, target_v]):
                 cut += 1
-                cut_usual_min += dist_before[k, sink + target] / 60.0
+                cut_usual_min += usual_s / 60.0
                 continue
-            uncongested.append(max(0.0, dist_after[k, sink + target] - dist_before[k, sink + target]) / 60.0)
-        late = max(0.0, dist_final[k, sink + target] - dist_before[k, sink + target]) / 60.0
+            uncongested.append(max(0.0, dist_after[k, target_v] - usual_s) / 60.0)
+        late = max(0.0, dist_final[k, target_v] - usual_s) / 60.0
         if direct:
             delays.append(late)
         else:

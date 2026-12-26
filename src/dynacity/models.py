@@ -39,6 +39,8 @@ from .status import CanonicalState
 # Canonical column order for every probability matrix in the package. Derived
 # from the enum so it cannot drift from the state taxonomy.
 LABELS = [state.value for state in CanonicalState]
+_LABEL_TO_INDEX = {label: index for index, label in enumerate(LABELS)}
+_UNKNOWN_INDEX = _LABEL_TO_INDEX[CanonicalState.UNKNOWN.value]
 
 # Feature allowlist. Chosen rather than "everything in the panel" so that
 # identifiers (object_id, parcel_id) and the answer itself (target_state,
@@ -122,11 +124,21 @@ class NoChangeForecaster:
 
         return self
 
+    def transition_matrix(self, interval: int = 2) -> np.ndarray:
+        """Return the (len(LABELS), len(LABELS)) persistence transition matrix."""
+
+        return np.eye(len(LABELS), dtype=np.float64)
+
     def predict_proba(self, frame: pd.DataFrame) -> pd.DataFrame:
-        result = np.zeros((len(frame), len(LABELS)), dtype=np.float64)
-        lookup = {label: index for index, label in enumerate(LABELS)}
-        for row_index, state in enumerate(frame["current_state"].fillna("unknown")):
-            result[row_index, lookup.get(str(state), lookup["unknown"])] = 1.0
+        if frame.empty:
+            return pd.DataFrame(np.zeros((0, len(LABELS)), dtype=np.float64), columns=LABELS)
+        indices = (
+            frame["current_state"]
+            .map(_LABEL_TO_INDEX)
+            .fillna(_UNKNOWN_INDEX)
+            .to_numpy(dtype=np.intp)
+        )
+        result = self.transition_matrix()[indices]
         return pd.DataFrame(result, columns=LABELS)
 
 
@@ -172,12 +184,21 @@ class MarkovForecaster:
             self._matrices[int(interval)] = by_state
         return self
 
+    def transition_matrix(self, interval: int = 2) -> np.ndarray:
+        """Return the (len(LABELS), len(LABELS)) transition matrix for the nearest fitted interval."""
+
+        if not self._matrices:
+            raise RuntimeError("Markov model has not been fitted")
+        available = sorted(self._matrices)
+        nearest = min(available, key=lambda value: abs(value - int(interval)))
+        matrix = self._matrices[nearest]
+        return np.stack([matrix[label] for label in LABELS], axis=0).astype(np.float64, copy=False)
+
     def predict_proba(self, frame: pd.DataFrame) -> pd.DataFrame:
         """Look up each row's stored transition row.
 
-        Grouped by (interval length, current state) rather than iterated per row:
-        the engine calls this once per rollout step with `draws × objects` rows,
-        so a Python-level loop over rows dominates forecast latency.
+        Maps `current_state` to integer indices into each interval's compact
+        `(8, 8)` matrix so inference avoids sorting or scanning Python strings.
 
         Rows whose `interval_years` was never fitted fall back to the nearest
         observed length instead of raising — the engine steps in fixed 2-year
@@ -188,29 +209,29 @@ class MarkovForecaster:
 
         if not self._matrices:
             raise RuntimeError("Markov model has not been fitted")
+        if frame.empty:
+            return pd.DataFrame(np.zeros((0, len(LABELS)), dtype=np.float64), columns=LABELS)
         available = sorted(self._matrices)
         requested = (
             frame["interval_years"].fillna(available[0]).astype(int).to_numpy()
             if "interval_years" in frame
             else np.full(len(frame), available[0], dtype=int)
         )
-        current_states = (
+        state_indices = (
             frame["current_state"]
-            .fillna(CanonicalState.UNKNOWN.value)
-            .astype(str)
-            .to_numpy()
+            .map(_LABEL_TO_INDEX)
+            .fillna(_UNKNOWN_INDEX)
+            .to_numpy(dtype=np.intp)
         )
+        first_interval = int(requested[0])
+        if np.all(requested == first_interval):
+            result = self.transition_matrix(first_interval)[state_indices]
+            return pd.DataFrame(result, columns=LABELS)
         result = np.zeros((len(frame), len(LABELS)), dtype=np.float64)
         for requested_interval in np.unique(requested):
-            interval = min(
-                available,
-                key=lambda value: abs(value - int(requested_interval)),
-            )
             interval_mask = requested == requested_interval
-            matrix = self._matrices[interval]
-            for state in np.unique(current_states[interval_mask]):
-                state_mask = interval_mask & (current_states == state)
-                result[state_mask] = matrix.get(str(state), matrix["unknown"])
+            mat = self.transition_matrix(int(requested_interval))
+            result[interval_mask] = mat[state_indices[interval_mask]]
         return pd.DataFrame(result, columns=LABELS)
 
 
@@ -321,6 +342,61 @@ class GradientBoostingForecaster:
         )
         self.pipeline.fit(frame, frame["target_state"], model__sample_weight=weights)
         return self
+
+    def prepare_base_features(self, base: pd.DataFrame) -> tuple | None:
+        """Pre-transform static per-object covariates once for fast (object, state) rollouts."""
+
+        if self.pipeline is None:
+            raise RuntimeError("gradient model has not been fitted")
+        if base.empty:
+            return None
+        preprocess = self.pipeline.named_steps["preprocess"]
+        classifier = self.pipeline.named_steps["model"]
+        x_base = preprocess.transform(base)
+        if not isinstance(x_base, np.ndarray) or x_base.ndim != 2:
+            return None
+        cat_features = list(self.categorical_features)
+        if "current_state" in cat_features:
+            state_col = x_base.shape[1] - len(cat_features) + cat_features.index("current_state")
+            probe = pd.concat([base.iloc[[0]]] * len(LABELS), ignore_index=True)
+            probe["current_state"] = LABELS
+            x_probe = preprocess.transform(probe)
+            encoded_states = np.asarray(x_probe[:, state_col], dtype=x_base.dtype).copy()
+        else:
+            state_col = None
+            encoded_states = None
+        classes = [str(label) for label in classifier.classes_]
+        class_mapping = [
+            (src_idx, _LABEL_TO_INDEX[label])
+            for src_idx, label in enumerate(classes)
+            if label in _LABEL_TO_INDEX
+        ]
+        return (x_base, state_col, encoded_states, class_mapping, classifier)
+
+    def predict_proba_pairs(
+        self,
+        prepared: tuple,
+        obj_indices: np.ndarray,
+        state_indices: np.ndarray,
+    ) -> np.ndarray:
+        """Predict aligned probabilities for arbitrary (object_index, state_index) pairs."""
+
+        if len(obj_indices) == 0:
+            return np.empty((0, len(LABELS)), dtype=np.float64)
+        x_base, state_col, encoded_states, class_mapping, classifier = prepared
+        x_batch = x_base[obj_indices].copy()
+        if state_col is not None:
+            x_batch[:, state_col] = encoded_states[state_indices]
+        values = classifier.predict_proba(x_batch)
+        aligned = np.zeros((len(obj_indices), len(LABELS)), dtype=np.float64)
+        for src_idx, dst_idx in class_mapping:
+            aligned[:, dst_idx] = values[:, src_idx]
+        totals = aligned.sum(axis=1, keepdims=True)
+        missing = totals[:, 0] == 0
+        if np.any(missing):
+            aligned[missing, _UNKNOWN_INDEX] = 1.0
+            totals = aligned.sum(axis=1, keepdims=True)
+        return aligned / totals
 
     def predict_proba(self, frame: pd.DataFrame) -> pd.DataFrame:
         if self.pipeline is None:

@@ -14,8 +14,13 @@ function sceneCameraKey() {
 }
 function refreshCameraGeometry(now,force=false) {
   const key=sceneCameraKey();
-  if(key===viewGeometryKey||(!force&&now-viewGeometryTime<90))return;
+  if(key===viewGeometryKey) {
+    if(force&&typeof rebuildStaticLayers==='function')rebuildStaticLayers();
+    return;
+  }
+  if(!force&&now-viewGeometryTime<90)return;
   viewGeometryKey=key;viewGeometryTime=now;baseLayers=layers();
+  if(typeof rebuildStaticLayers==='function')rebuildStaticLayers();
 }
 function cameraChanged() {
   if(viewRefreshFrame)return;

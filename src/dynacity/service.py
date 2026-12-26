@@ -12,16 +12,25 @@ engine without touching disk.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
+import gzip
+import hashlib
+from importlib.resources import files
+import json
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import Message, Receive, Scope, Send
 
-from .contracts import ForecastRequest, ForecastResult, UrbanStateSnapshot
+from .contracts import EvidenceLevel, ForecastRequest, ForecastResult, UrbanStateSnapshot
 from .comparison import compare_forecast
 from .engine import ForecastEngine
 from .evidence import EvidenceBundle, verify_bundle
+from .kpis import DEFAULT_KPIS
 from .limits import RequestBudget
 from .map_query import ask_map
 from .planning import PlanningRequest, PlanningResult, plan
@@ -76,6 +85,184 @@ class ViewerAskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=1000)
 
 
+_GZIP_MIN_SIZE = 1024
+
+
+@dataclass(frozen=True)
+class _Precompressed:
+    raw: bytes
+    gzipped: bytes | None
+    media_type: str
+    headers: dict[str, str]
+
+
+_PEOPLE_MESHES_CACHE: _Precompressed | None = None
+
+
+def _precompress(
+    raw: bytes,
+    *,
+    media_type: str,
+    headers: dict[str, str] | None = None,
+) -> _Precompressed:
+    gzipped = gzip.compress(raw, compresslevel=6) if len(raw) >= _GZIP_MIN_SIZE else None
+    return _Precompressed(
+        raw=raw,
+        gzipped=gzipped,
+        media_type=media_type,
+        headers=dict(headers or {}),
+    )
+
+
+def _precompress_json(
+    payload: Any,
+    *,
+    headers: dict[str, str] | None = None,
+) -> _Precompressed:
+    raw = json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        indent=None,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return _precompress(raw, media_type="application/json", headers=headers)
+
+
+def _accepts_gzip(headers: Headers) -> bool:
+    header = headers.get("accept-encoding", "")
+    for part in header.split(","):
+        token, *params = (piece.strip().lower() for piece in part.split(";"))
+        if token == "gzip":
+            for param in params:
+                if param.startswith("q="):
+                    try:
+                        if float(param[2:]) == 0.0:
+                            return False
+                    except ValueError:
+                        pass
+            return True
+    return False
+
+
+# Binary or already compressed: gzip costs seconds on a point cloud, on the event
+# loop, and saves little or nothing.
+_NO_GZIP_TYPES = frozenset({
+    "application/gzip", "application/octet-stream", "application/pdf", "application/zip",
+    "font/woff", "font/woff2", "text/event-stream",
+})
+
+
+def _skips_gzip(content_type: str) -> bool:
+    media_type = content_type.partition(";")[0].strip().lower()
+    return media_type in _NO_GZIP_TYPES or (
+        media_type.startswith(("image/", "audio/", "video/")) and media_type != "image/svg+xml"
+    )
+
+
+class SelectiveGZipMiddleware:
+    """Starlette's GZipMiddleware, for text responses to clients that accept gzip.
+
+    Starlette's own looks for the word "gzip" in Accept-Encoding, so it also
+    compresses for `gzip;q=0`, and it compresses every media type. The choice
+    needs the response's type, so it is made when the response starts: the
+    headers go through Starlette's responder, or straight out.
+    """
+
+    def __init__(self, app: Any, minimum_size: int = 500, compresslevel: int = 9) -> None:
+        self.app = app
+        self.minimum_size = minimum_size
+        self.compresslevel = compresslevel
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        skip = False
+
+        async def send_out(message: Message) -> None:
+            # Routes that negotiate gzip themselves already name Accept-Encoding.
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(raw=message["headers"])
+                names = [name.strip() for line in headers.getlist("vary") for name in line.split(",")]
+                if names:
+                    headers["Vary"] = ", ".join({name.lower(): name for name in names if name}.values())
+            await send(message)
+
+        async def app(scope: Scope, receive: Receive, compressed_send: Send) -> None:
+            async def choose(message: Message) -> None:
+                nonlocal skip
+                if message["type"] == "http.response.start":
+                    skip = _skips_gzip(Headers(raw=message["headers"]).get("content-type", ""))
+                await (send_out if skip else compressed_send)(message)
+
+            await self.app(scope, receive, choose)
+
+        if not _accepts_gzip(Headers(scope=scope)):
+            # Starlette then only adds `Vary`, so caches keep the two versions apart.
+            scope = {**scope, "headers": [h for h in scope["headers"] if h[0].lower() != b"accept-encoding"]}
+        await GZipMiddleware(app, self.minimum_size, self.compresslevel)(scope, receive, send_out)
+
+
+def _serve_precompressed(request: Request, payload: _Precompressed) -> Response:
+    headers = dict(payload.headers)
+    headers["Vary"] = "Accept-Encoding"
+    if payload.gzipped is not None and _accepts_gzip(request.headers):
+        headers["Content-Encoding"] = "gzip"
+        return Response(content=payload.gzipped, media_type=payload.media_type, headers=headers)
+    return Response(content=payload.raw, media_type=payload.media_type, headers=headers)
+
+
+def _people_meshes_payload() -> _Precompressed | None:
+    global _PEOPLE_MESHES_CACHE
+    if _PEOPLE_MESHES_CACHE is None:
+        asset = files("dynacity").joinpath("assets/people/meshes.json")
+        if not asset.is_file():
+            return None
+        _PEOPLE_MESHES_CACHE = _precompress(
+            asset.read_bytes(),
+            media_type="application/json",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+    return _PEOPLE_MESHES_CACHE
+
+
+def _baseline_scope(snapshot_id: str, data_version: str, object_ids: Sequence[str]) -> tuple[str, str, int, str]:
+    """Which city a baseline describes: snapshot, data version, and its buildings in order."""
+
+    digest = hashlib.sha256(json.dumps(list(object_ids)).encode("utf-8")).hexdigest()
+    return snapshot_id, data_version, len(object_ids), digest
+
+
+def _baseline_key(horizon_years: int, draws: int, seed: int, kpis: Sequence[str], scope: tuple) -> tuple:
+    return horizon_years, draws, seed, tuple(sorted(set(kpis))), scope
+
+
+def _startup_baseline_key(forecast: ForecastResult) -> tuple | None:
+    """The key a saved forecast answers, read from the forecast itself; None if it cannot be told."""
+
+    if (
+        forecast.evidence_level != EvidenceLevel.EMPIRICAL_BAU
+        or forecast.monte_carlo_draws is None
+        or forecast.monte_carlo_seed is None
+        or not forecast.kpis
+    ):
+        return None
+    horizon = max(item.year_offset for item in forecast.kpis)
+    kpis = {item.kpi for item in forecast.kpis}
+    # Every KPI at every two-year step, or a comparison would miss a band.
+    if {(k.year_offset, k.kpi) for k in forecast.kpis} != {(y, k) for y in range(2, horizon + 1, 2) for k in kpis}:
+        return None
+    return _baseline_key(
+        horizon, forecast.monte_carlo_draws, forecast.monte_carlo_seed, tuple(kpis),
+        _baseline_scope(
+            forecast.baseline_snapshot_id, forecast.data_version,
+            [item.object_id for item in forecast.first_step_transitions],
+        ),
+    )
+
+
 def create_app(
     engine: ForecastEngine,
     scenario_client: Any | None = None,
@@ -94,6 +281,8 @@ def create_app(
     beirut001: dict | None = None,
     planner_context: Any | None = None,
     planner_trees: dict | None = None,
+    clustering: dict | None = None,
+    poverty: dict | None = None,
 ) -> FastAPI:
     def spend_llm_call() -> None:
         # Checked before any model call; a refused request costs nothing.
@@ -146,6 +335,38 @@ def create_app(
             "assumption-based and are not causal recommendations."
         ),
     )
+    app.add_middleware(SelectiveGZipMiddleware, minimum_size=_GZIP_MIN_SIZE, compresslevel=6)
+
+    # Pre-serialize and pre-gzip immutable multi-MB responses once at startup so
+    # repeated loads do zero per-request JSON serialization or compression CPU.
+    beirut001_cached = (
+        _precompress_json(beirut001, headers={"Cache-Control": "private, no-store"})
+        if beirut001 is not None
+        else None
+    )
+    viewer_html_cached = (
+        _precompress(viewer_html.encode("utf-8"), media_type="text/html; charset=utf-8")
+        if viewer_html is not None
+        else None
+    )
+
+    # Business-as-usual baselines, keyed by everything they depend on and kept
+    # with the model that made them. The startup forecast counts as one only if
+    # its own record (seed, draws, KPIs, data version, buildings) says so.
+    bau_cache: dict[tuple, tuple[Any, ForecastResult]] = {}
+
+    def baseline_key(request: ForecastRequest) -> tuple:
+        snapshot = request.snapshot
+        return _baseline_key(
+            request.scenario.horizon_years, request.draws, request.seed,
+            request.scenario.requested_kpis or DEFAULT_KPIS,
+            _baseline_scope(snapshot.snapshot_id, snapshot.data_version, [o.object_id for o in snapshot.objects]),
+        )
+
+    if viewer_forecast is not None and viewer_forecast.model_version == engine.bundle.model_version:
+        startup_key = _startup_baseline_key(viewer_forecast)
+        if startup_key is not None:
+            bau_cache[startup_key] = (engine.bundle.forecaster, viewer_forecast)
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -229,10 +450,25 @@ def create_app(
         return {"available": beirut001 is not None}
 
     @app.get("/v1/beirut001/buildings")
-    def beirut001_buildings():
-        if beirut001 is None:
+    def beirut001_buildings(request: Request) -> Response:
+        if beirut001_cached is None:
             raise HTTPException(status_code=404, detail="No Beirut 001 pack loaded")
-        return JSONResponse(beirut001, headers={"Cache-Control": "private, no-store"})
+        return _serve_precompressed(request, beirut001_cached)
+
+    # The Clusters lens (`clustering.viewer_layers`), fetched when the lens is
+    # first opened so the page itself stays light.
+    @app.get("/v1/viewer/clustering")
+    def clustering_layers():
+        if clustering is None:
+            raise HTTPException(status_code=404, detail="No clustering outputs loaded (serve --clustering)")
+        return JSONResponse(clustering, headers={"Cache-Control": "no-cache"})
+
+    # UN-Habitat's 2020 poverty zones: humanitarian use only, so private and never cached.
+    @app.get("/v1/viewer/clustering/poverty")
+    def clustering_poverty():
+        if poverty is None:
+            raise HTTPException(status_code=404, detail="No poverty zones loaded (serve --poverty)")
+        return JSONResponse(poverty, headers={"Cache-Control": "private, no-store"})
 
     # Viewer mode: the 3D page is served from the same origin as the API, and
     # scenarios run against the snapshot held here. The browser only ever sends
@@ -253,10 +489,17 @@ def create_app(
                 raise HTTPException(status_code=404, detail="no such tile")
             return Response(tiles.get(z, x, y), media_type="image/png", headers={"Cache-Control": "no-cache"})
 
-    if viewer_html is not None:
+    if viewer_html_cached is not None:
         @app.get("/", response_class=HTMLResponse, include_in_schema=False)
-        def viewer_page() -> str:
-            return viewer_html
+        def viewer_page(request: Request) -> Response:
+            return _serve_precompressed(request, viewer_html_cached)
+
+        @app.get("/v1/viewer/assets/people-meshes.json", include_in_schema=False)
+        def viewer_people_meshes(request: Request) -> Response:
+            asset = _people_meshes_payload()
+            if asset is None:
+                raise HTTPException(status_code=404, detail="Pedestrian meshes unavailable")
+            return _serve_precompressed(request, asset)
 
     if viewer_snapshot is not None:
         @app.post("/v1/viewer/scenario")
@@ -275,12 +518,20 @@ def create_app(
             comparison = None
             traffic = None
             if compilation.scenario is not None:
+                forecast_req = ForecastRequest(
+                    snapshot=viewer_snapshot, scenario=compilation.scenario, draws=viewer_draws
+                )
+                bau_key = baseline_key(forecast_req)
+                forecaster = engine.bundle.forecaster
+                made_by, cached_baseline = bau_cache.get(bau_key, (None, None))
+                if made_by is not forecaster:
+                    cached_baseline = None
                 try:
-                    compared = compare_forecast(engine, ForecastRequest(
-                        snapshot=viewer_snapshot, scenario=compilation.scenario, draws=viewer_draws
-                    ))
+                    compared = compare_forecast(engine, forecast_req, baseline=cached_baseline)
                 except ValueError as exc:
                     raise HTTPException(status_code=422, detail=str(exc)) from exc
+                if cached_baseline is None and engine.bundle.forecaster is forecaster:
+                    bau_cache[bau_key] = (forecaster, compared["baseline"])
                 forecast = forecast_summary(compared["forecast"])
                 baseline = forecast_summary(compared["baseline"])
                 comparison = compared["comparison"]
@@ -313,10 +564,10 @@ def create_app(
                                 headers={"Cache-Control": "no-cache"})
 
         @app.get("/v1/planner/roads")
-        def planner_road_list() -> dict:
+        def planner_road_list(request: Request) -> Response:
             if "roads" not in planner_cache:
-                planner_cache["roads"] = planner_roads(viewer_traffic)
-            return planner_cache["roads"]
+                planner_cache["roads"] = _precompress_json(planner_roads(viewer_traffic))
+            return _serve_precompressed(request, planner_cache["roads"])
 
         # Mapped trees (planner.planner_trees); an empty collection without `serve --landscape`.
         @app.get("/v1/planner/trees")

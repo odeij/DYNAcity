@@ -307,5 +307,5 @@ test('walkers are Rocketbox people in one layer; pose follows the distance walke
 test('without people models the walkers keep the simple figure',()=>{
   const {run}=fixture();run('mobilityLab.people=true');
   const ids=run('pedestrianLayers(0)').map(l=>l.id);
-  assert.ok(ids.includes('pedestrian-walkers'));
+  assert.ok(ids.includes('pedestrian-walkers-fallback'));
 });

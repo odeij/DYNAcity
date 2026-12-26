@@ -242,3 +242,4 @@ class ForecastResult(BaseModel):
     baseline_as_of: date | None = None
     training_intervals: list[str] = Field(default_factory=list)
     monte_carlo_draws: int | None = Field(default=None, ge=50)
+    monte_carlo_seed: int | None = Field(default=None, ge=0)
