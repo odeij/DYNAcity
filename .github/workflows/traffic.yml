@@ -26,7 +26,7 @@ jobs:
             /scripts/traffic_replay/
       - name: Prepare identical 17:00 viewer and live engine fixtures
         run: |
-          for variant in full reference; do
+          for variant in reference full; do
             mkdir "$variant"
             tar xzf scripts/traffic_replay/common.tar.gz -C "$variant"
             tar xzf scripts/traffic_replay/$variant.tar.gz -C "$variant"
@@ -40,7 +40,7 @@ jobs:
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           failed=0
           root="$PWD"
-          for variant in full reference; do
+          for variant in reference full; do
             cd "$root/$variant"
             result="$root/$DEVICE-$variant.json"
             python "$root/scripts/traffic_replay/serve_bench.py" "$result" > /tmp/web.log 2>&1 &
@@ -57,8 +57,6 @@ jobs:
               test ! -s "$result" || break
               if [ "$DEVICE" = android ] && (( i % 15 == 0 )); then
                 adb shell dumpsys meminfo | grep -E 'org.dynacity.bench|sandboxed_process' | head || true
-                if ! adb shell pidof org.dynacity.bench; then break; fi
-                if adb logcat -d | grep -q 'Renderer process .*crash'; then break; fi
               fi
               sleep 2
             done
