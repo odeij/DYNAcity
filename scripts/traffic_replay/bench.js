@@ -15,7 +15,25 @@
     revision:trafficMetrics?.revision,visible:+document.getElementById('scene').dataset.trafficVisibleCars});
   let worker;
   const assert=(ok,msg)=>{if(!ok)throw Error(msg);};
-  async function sample(zoom,action){
+  async function sample(zoom,action,warm=false){
+    let prepMs=0,prepGap=0,prepFreeze=0;
+    if(warm&&action==='close'&&typeof closurePrepared==='function'){
+      const input=document.getElementById('q');
+      input.value='close Hamra Street';
+      const start=now();
+      let last=start,changed=start,clock=trafficClock;
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+      do{
+        await frame();
+        const n=now();
+        prepGap=Math.max(prepGap,n-last);last=n;
+        prepFreeze=Math.max(prepFreeze,n-changed);
+        if(clock!==trafficClock){clock=trafficClock;changed=n;}
+        assert(cityWorker===worker&&cityRunning&&!ui.closedRoads.size,'draft applied early or reset');
+        assert(n-start<90000,'draft timeout');
+      }while(!closurePrepared()||document.getElementById('closure-prep')?.hidden);
+      prepMs=now()-start;
+    }
     const before=stats(),t=now(),times=[];
     const ready=typeof openFrame!=="undefined"&&!!openFrame;
     let firstStep=null,workerCost=null,editCost=null;
@@ -51,7 +69,7 @@
     times.sort((a,b)=>a-b);
     const after=stats();
     result.rows.push({zoom,action:action||'running',before,after,fps:+(times.length*1000/(last-t)).toFixed(2),
-      frames:times.length,ms:last-t,p95:times[Math.floor(times.length*.95)],worst:times.at(-1),maxFreeze,firstStep,workerCost,editCost,ready,submitMs,firstGap,ack,applied});
+      frames:times.length,ms:last-t,p95:times[Math.floor(times.length*.95)],worst:times.at(-1),maxFreeze,warm,prepMs,prepGap,prepFreeze,firstStep,workerCost,editCost,ready,submitMs,firstGap,ack,applied});
     assert(after.time>before.time&&after.entered>before.entered&&after.visible>0,'no progress');
     if(action)assert(applied!==null&&after.held>0===(action==='close'),'closure state');
   }
@@ -71,7 +89,7 @@
       map.jumpTo({center:[35.482,33.895],zoom,pitch:zoom>15?40:0,bearing:0});
       await wait(3000);
       await sample(zoom);
-      if(zoom===16)for(let i=0;i<3;i++){await sample(zoom,'close');await sample(zoom,'reopen');}
+      if(zoom===16)for(let i=0;i<4;i++){await sample(zoom,'close',i>0);await sample(zoom,'reopen',i>0);}
     }
     result.passed=true;
   }catch(e){result.error=String(e);result.stack=e.stack;}

@@ -63,7 +63,7 @@ jobs:
             kill "$server"
             if [ "$DEVICE" = desktop ]; then kill "$browser" || true; fi
             cat "$result" || failed=1
-            jq -e '.passed and (.rows|length==9)' "$result" || failed=1
+            jq -e '.passed and (.rows|length==11)' "$result" || failed=1
           done
           exit "$failed"
       - if: failure()
