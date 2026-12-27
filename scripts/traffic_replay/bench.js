@@ -17,6 +17,7 @@
   const assert=(ok,msg)=>{if(!ok)throw Error(msg);};
   async function sample(zoom,action){
     const before=stats(),t=now(),times=[];
+    const ready=typeof openFrame!=="undefined"&&!!openFrame;
     let submitMs=null,firstGap=null;
     let last=t,ack=null,applied=null,lastClock=before.time,lastChange=t,maxFreeze=0;
     if(action){
@@ -41,7 +42,7 @@
     times.sort((a,b)=>a-b);
     const after=stats();
     result.rows.push({zoom,action:action||'running',before,after,fps:+(times.length*1000/(last-t)).toFixed(2),
-      frames:times.length,ms:last-t,p95:times[Math.floor(times.length*.95)],worst:times.at(-1),maxFreeze,submitMs,firstGap,ack,applied});
+      frames:times.length,ms:last-t,p95:times[Math.floor(times.length*.95)],worst:times.at(-1),maxFreeze,ready,submitMs,firstGap,ack,applied});
     assert(after.time>before.time&&after.entered>before.entered&&after.visible>0,'no progress');
     if(action)assert(applied!==null&&after.held>0===(action==='close'),'closure state');
   }
@@ -61,7 +62,7 @@
       map.jumpTo({center:[35.482,33.895],zoom,pitch:zoom>15?40:0,bearing:0});
       await wait(3000);
       await sample(zoom);
-      if(zoom===16){await sample(zoom,'close');await sample(zoom,'reopen');}
+      if(zoom===16)for(let i=0;i<3;i++){await sample(zoom,'close');await sample(zoom,'reopen');}
     }
     result.passed=true;
   }catch(e){result.error=String(e);result.stack=e.stack;}
