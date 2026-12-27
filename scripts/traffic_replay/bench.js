@@ -15,27 +15,11 @@
     revision:trafficMetrics?.revision,visible:+document.getElementById('scene').dataset.trafficVisibleCars});
   let worker;
   const assert=(ok,msg)=>{if(!ok)throw Error(msg);};
-  async function sample(zoom,action,warm=false){
-    let prepMs=0,prepGap=0,prepFreeze=0;
-    if(warm&&action==='close'&&typeof closurePrepared==='function'){
-      const input=document.getElementById('q');
-      input.value='close Hamra Street';
-      const start=now();
-      let last=start,changed=start,clock=trafficClock;
-      input.dispatchEvent(new Event('input',{bubbles:true}));
-      do{
-        await frame();
-        const n=now();
-        prepGap=Math.max(prepGap,n-last);last=n;
-        prepFreeze=Math.max(prepFreeze,n-changed);
-        if(clock!==trafficClock){clock=trafficClock;changed=n;}
-        assert(cityWorker===worker&&cityRunning&&!ui.closedRoads.size,'draft applied early or reset');
-        assert(n-start<90000,'draft timeout');
-      }while(!closurePrepared()||document.getElementById('closure-prep')?.hidden);
-      prepMs=now()-start;
-      // Leave a realistic input interval after the indicator appears.
-      await wait(450);
-    }
+  async function sample(zoom,action,road='Hamra Street'){
+    const predicted=typeof targetKey==='string'&&targetKey?JSON.parse(targetKey):[];
+    const predictedRoad=predicted.length?DATA.traffic.roads[predicted[0]].name:null;
+    const expected=action==='close'?matchRoad(road)[0].filter(i=>canPedestrianise(DATA.traffic.roads[i])):[];
+    const cacheHit=!!action&&!!openFrame?.follow&&JSON.stringify(expected)===JSON.stringify(predicted);
     const before=stats(),t=now(),times=[];
     const ready=typeof openFrame!=="undefined"&&!!openFrame;
     let firstStep=null,workerCost=null,editCost=null;
@@ -50,10 +34,11 @@
     let last=t,ack=null,applied=null,lastClock=before.time,lastChange=t,maxFreeze=0;
     if(action){
       const input=document.getElementById('q');
-      input.value=action+' Hamra Street';
+      input.value=action+' '+road;
+      input.dispatchEvent(new Event('input',{bubbles:true}));
       document.getElementById('prompt').requestSubmit();
       submitMs=now()-t;
-      assert(ui.closedRoads.size===(action==='close'?13:0),'wrong segment count '+ui.closedRoads.size);
+      assert(expected.length===(action==='close'?(road==='Hamra Street'?13:8):0)&&ui.closedRoads.size===expected.length&&expected.every(i=>ui.closedRoads.has(i)),'wrong segment count '+ui.closedRoads.size);
     }
     do{
       await frame();
@@ -71,7 +56,7 @@
     times.sort((a,b)=>a-b);
     const after=stats();
     result.rows.push({zoom,action:action||'running',before,after,fps:+(times.length*1000/(last-t)).toFixed(2),
-      frames:times.length,ms:last-t,p95:times[Math.floor(times.length*.95)],worst:times.at(-1),maxFreeze,warm,prepMs,prepGap,prepFreeze,firstStep,workerCost,editCost,ready,submitMs,firstGap,ack,applied});
+      frames:times.length,ms:last-t,p95:times[Math.floor(times.length*.95)],worst:times.at(-1),maxFreeze,road,predictedRoad,cacheHit,firstStep,workerCost,editCost,ready,submitMs,firstGap,ack,applied});
     assert(after.time>before.time&&after.entered>before.entered&&after.visible>0,'no progress');
     if(action)assert(applied!==null&&after.held>0===(action==='close'),'closure state');
   }
@@ -91,7 +76,9 @@
       map.jumpTo({center:[35.482,33.895],zoom,pitch:zoom>15?40:0,bearing:0});
       await wait(3000);
       await sample(zoom);
-      if(zoom===16)for(let i=0;i<4;i++){await sample(zoom,'close',i>0);await sample(zoom,'reopen',i>0);}
+      if(zoom===16)for(const road of ['Hamra Street','Hamra Street','Hamra Street',"Jeanne d'Arc Street"]){
+        await sample(zoom,'close',road);await sample(zoom,'reopen',road);
+      }
     }
     result.passed=true;
   }catch(e){result.error=String(e);result.stack=e.stack;}
