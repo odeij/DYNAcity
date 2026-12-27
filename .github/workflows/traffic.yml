@@ -53,7 +53,15 @@ jobs:
               google-chrome --headless --no-sandbox --enable-unsafe-swiftshader --use-angle=swiftshader --window-size=1440,900 --user-data-dir="/tmp/chrome-$variant" "http://127.0.0.1:8765/?traffic=1&hour=17&trafficStats=1" > /tmp/chrome.log 2>&1 &
               browser=$!
             fi
-            for i in {1..550}; do test ! -s "$result" || break; sleep 2; done
+            for i in {1..550}; do
+              test ! -s "$result" || break
+              if [ "$DEVICE" = android ] && (( i % 15 == 0 )); then
+                adb shell dumpsys meminfo | grep -E 'org.dynacity.bench|sandboxed_process' | head || true
+                if ! adb shell pidof org.dynacity.bench; then break; fi
+                if adb logcat -d | grep -q 'Renderer process .*crash'; then break; fi
+              fi
+              sleep 2
+            done
             kill "$server"
             if [ "$DEVICE" = desktop ]; then kill "$browser" || true; fi
             cat "$result" || failed=1
