@@ -33,6 +33,8 @@
         assert(n-start<90000,'draft timeout');
       }while(!closurePrepared()||document.getElementById('closure-prep')?.hidden);
       prepMs=now()-start;
+      // Leave a realistic input interval after the indicator appears.
+      await wait(450);
     }
     const before=stats(),t=now(),times=[];
     const ready=typeof openFrame!=="undefined"&&!!openFrame;
