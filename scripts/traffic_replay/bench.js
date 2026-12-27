@@ -18,6 +18,14 @@
   async function sample(zoom,action){
     const before=stats(),t=now(),times=[];
     const ready=typeof openFrame!=="undefined"&&!!openFrame;
+    let firstStep=null,workerCost=null,editCost=null;
+    const observe=({data})=>{
+      if(data.edited)editCost=data.ms;
+      if(data.metrics?.revision>before.revision&&firstStep===null){
+        firstStep=now()-t;workerCost=data.cost;
+      }
+    };
+    if(action)worker.addEventListener('message',observe);
     let submitMs=null,firstGap=null;
     let last=t,ack=null,applied=null,lastClock=before.time,lastChange=t,maxFreeze=0;
     if(action){
@@ -39,10 +47,11 @@
       if(action&&applied===null&&trafficMetrics.revision>before.revision)applied=n-t;
       if(n-t>105000)break;
     }while(last-t<10000||times.length<8||trafficClock<=before.time||trafficMetrics.entered<=before.entered||(action&&applied===null));
+    worker.removeEventListener("message",observe);
     times.sort((a,b)=>a-b);
     const after=stats();
     result.rows.push({zoom,action:action||'running',before,after,fps:+(times.length*1000/(last-t)).toFixed(2),
-      frames:times.length,ms:last-t,p95:times[Math.floor(times.length*.95)],worst:times.at(-1),maxFreeze,ready,submitMs,firstGap,ack,applied});
+      frames:times.length,ms:last-t,p95:times[Math.floor(times.length*.95)],worst:times.at(-1),maxFreeze,firstStep,workerCost,editCost,ready,submitMs,firstGap,ack,applied});
     assert(after.time>before.time&&after.entered>before.entered&&after.visible>0,'no progress');
     if(action)assert(applied!==null&&after.held>0===(action==='close'),'closure state');
   }
